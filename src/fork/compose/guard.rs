@@ -23,13 +23,13 @@ fn is_manager_image(image: &str) -> bool {
     let r = repo_of(image);
     let last = r.rsplit('/').next().unwrap_or("");
     r == "portabase/portabase" || r == "portabase/agent" || r.starts_with("ghcr.io/portabase/") || r.ends_with("/portabase/portabase") || r.ends_with("/portabase/agent")
-        || r.contains("portabase-agent-fork") || r.contains("getarcaneapp/arcane") || last == "arcane"
+        || r.contains("portabase-agent-fork") || r.starts_with("getarcaneapp/") || r.contains("/getarcaneapp/") || last == "arcane"
 }
 fn is_hex64(s: &str) -> bool {
     crate::fork::restore::is_hex64(s)
 }
 
-/// own id ∪ Portabase / agent / Arcane images ∪ containers that mount the docker socket ∪ `FORK_PROTECTED_CONTAINERS` (names or 64-hex ids).
+/// own id ∪ Portabase / agent / Arcane (`getarcaneapp/*` v3 manager + agent, legacy `arcane`) images ∪ containers that mount the docker socket ∪ `FORK_PROTECTED_CONTAINERS` (names or 64-hex ids).
 pub fn protected_ids(all: &[ContainerFacts], own_id: &str, extra: &[String]) -> HashSet<String> {
     let mut p: HashSet<String> = HashSet::new();
     p.insert(own_id.to_string());

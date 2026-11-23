@@ -48,6 +48,12 @@
 
 </div>
 
+> [!NOTE]
+> **This is a community fork, not the official Portabase project.**
+> It is based on [Portabase](https://github.com/Portabase/agent) by the Portabase team. Huge thanks to them for building and open-sourcing it.
+> For the official project, releases and support, see [portabase.io](https://portabase.io) and the [upstream repository](https://github.com/Portabase/agent).
+> This fork tracks upstream and adds its own changes on top; issues found here may not exist upstream.
+
 ## Installation
 
 You have 4 ways to install Portabase Agent:

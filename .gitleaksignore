@@ -8,3 +8,7 @@ c4062d796b80e0b61394f0bc7062938a678df1d1:docker-compose.yml:generic-api-key:29
 08ab07cf6a347f93c509df4849b028c30581cf8b:docker-compose.yml:generic-api-key:28
 2b4d89ce3b6ca20b68c5bd0ec751ce191a7feaf7:docker-compose.yml:generic-api-key:28
 057846d9590ff846a5c393ae2aac576072ac1899:docker-compose.yml:generic-api-key:28
+# W-SYNC 2026-11-23: two more upstream commits (1.26.1 refactor, 1.26.2 google-drive retry) carry the same public localhost DEV `EDGE_KEY` line 29
+# (serverUrl http://localhost:8887, decoded and checked). Exact fingerprints only.
+4e096ecbc757eabd30b586034022d19e8e938dad:docker-compose.yml:generic-api-key:29
+3c907adaae156da52d6ffa144df4aeb3fddd53d7:docker-compose.yml:generic-api-key:29

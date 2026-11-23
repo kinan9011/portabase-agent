@@ -35,11 +35,11 @@ K2 (dashboard signing key) rotation: generate the new pair offline → `pin_add(
 | git rev (agent) | `a440e2ce66d0e4ee14621e795e33d22bb5bf8d5a`, clean tree |
 | cargo features / platform | `fork-stacks` / `linux/amd64` |
 | built | 2026-11-07, buildx v0.36.1 |
-| published | **no** (owner decision, below) |
+| published | **no** (local build; release procedure below) |
 
-### Publishing (owner decision)
+### Publishing (releases)
 
-Nothing is pushed by the fork tooling. To publish, pick a registry and name (recommendation: GHCR under your own account, e.g. `ghcr.io/<you>/portabase-agent:<version>-fork`), then copy the archive **preserving the digest**: `skopeo copy --preserve-digests oci-archive:target/fork-image/image.oci.tar docker://<registry>/<name>:<tag>` (or `crane push target/fork-image/image.oci.tar <ref>`). Check: `docker buildx imagetools inspect <ref>` must show the digest recorded in `image.json`. Deploy by `@sha256:<digest>`. For multi-arch, dispatch `fork-image.yml`, then combine the per-arch images with `docker buildx imagetools create` at publish time. Record the published digest in the fork's compatibility matrix.
+Tag main as `<upstream version>-fork.<n>` (version part = `Cargo.toml` version), e.g. `git tag -a 1.26.3-fork.1 -m 1.26.3-fork.1 && git push origin 1.26.3-fork.1`. `.github/workflows/fork-release.yml` builds both platforms with `build-image.sh`, copies each OCI archive to `ghcr.io/<owner>/portabase-agent:<tag>-<arch>` with `skopeo copy --preserve-digests` (fails if the registry digest differs from `image.json`), then publishes the multi-arch tags `<tag>`, `<version>-fork`, `latest` and a GitHub release with the per-arch `image.json` records. `GITHUB_TOKEN` only. First publish: set the GHCR package to Public once (GitHub -> Packages). Deploy by `@sha256:<digest>` (the release notes show it). New upstream sync => `<new version>-fork.1`; fork-only fix => bump `.n`. Manual publishing (skopeo / crane) stays possible; `fork-image.yml` is still build-only.
 
 ## Restore target configuration (W17-i, ADR-007 A13)
 An agent becomes a **restore target** only when its host is configured for it. Until then it is a plain backup agent: it does **not** report `restore.target.v1`, the dashboard's restore planner blocks with `target_capability_missing`, and any restore task is refused by the agent (`capability_missing`).

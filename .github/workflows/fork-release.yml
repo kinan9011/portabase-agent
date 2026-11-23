@@ -1,0 +1,107 @@
+# Fork agent release. Push a tag `<upstream version>-fork.<n>` (e.g. 1.26.3-fork.1) on main to publish
+# ghcr.io/<owner>/portabase-agent:<tag> (+ `<version>-fork` alias, `latest`; amd64+arm64) and a GitHub release.
+# Builds with scripts/fork/build-image.sh (fork-stacks + Compose overlay, same as fork-image.yml), then copies the OCI archive
+# to GHCR digest-preserving (skopeo). GITHUB_TOKEN only: no other secrets. Third-party actions pinned by SHA.
+name: Fork release
+
+on:
+  push:
+    tags:
+      - "*.*.*-fork.*"
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: tag matches Cargo.toml
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Compare tag with Cargo.toml version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          PKG="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          [ "${TAG%%-fork.*}" = "$PKG" ] || { echo "::error::tag $TAG does not start with Cargo.toml version $PKG"; exit 1; }
+
+  build:
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {platform: linux/amd64, runner: ubuntu-latest, suffix: amd64}
+          - {platform: linux/arm64, runner: ubuntu-24.04-arm, suffix: arm64}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - name: Build (one platform, fork-stacks)
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          OUT: target/fork-image
+        run: bash scripts/fork/build-image.sh
+      - name: Push to GHCR by digest and verify
+        env:
+          TAG: ${{ github.ref_name }}
+          SUFFIX: ${{ matrix.suffix }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          IMG="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/portabase-agent"
+          WANT="$(python3 -c 'import json;print(json.load(open("target/fork-image/image.json"))["oci_manifest_digest"])')"
+          skopeo copy --preserve-digests --dest-creds "${GITHUB_ACTOR}:${GHCR_TOKEN}" \
+            "oci-archive:target/fork-image/image.oci.tar" "docker://$IMG:$TAG-$SUFFIX"
+          GOT="sha256:$(skopeo inspect --raw --creds "${GITHUB_ACTOR}:${GHCR_TOKEN}" "docker://$IMG:$TAG-$SUFFIX" | sha256sum | cut -d' ' -f1)"
+          [ "$GOT" = "$WANT" ] || { echo "::error::digest mismatch: pushed $GOT, built $WANT"; exit 1; }
+          echo "$IMG:$TAG-$SUFFIX $GOT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: image-json-${{ matrix.suffix }}
+          path: target/fork-image/image.json
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      packages: write
+    env:
+      TAG: ${{ github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: records
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Multi-arch manifest (<tag>, <version>-fork, latest)
+        id: img
+        run: |
+          IMG="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/portabase-agent"
+          docker buildx imagetools create -t "$IMG:$TAG" -t "$IMG:${TAG%.*}" -t "$IMG:latest" "$IMG:$TAG-amd64" "$IMG:$TAG-arm64"
+          docker buildx imagetools inspect "$IMG:$TAG"
+          echo "image=$IMG" >> "$GITHUB_OUTPUT"
+          echo "digest=$(docker buildx imagetools inspect "$IMG:$TAG" --format '{{.Manifest.Digest}}')" >> "$GITHUB_OUTPUT"
+      - name: GitHub release
+        run: |
+          mv records/image-json-amd64/image.json records/image-amd64.json
+          mv records/image-json-arm64/image.json records/image-arm64.json
+          gh release create "$TAG" records/image-amd64.json records/image-arm64.json --verify-tag --latest --title "$TAG" --generate-notes \
+            --notes "Image: \`${{ steps.img.outputs.image }}:$TAG\` (amd64, arm64) · digest \`${{ steps.img.outputs.digest }}\`. Based on upstream Portabase agent ${TAG%%-fork.*}. Per-arch build records attached."

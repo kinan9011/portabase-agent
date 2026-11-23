@@ -191,6 +191,19 @@ async fn refuses_own_container_manager_image_socket_mounter_and_listed_names() {
     let f = demo();
     f.add(3, PROJECT, "arc", "ghcr.io/getarcaneapp/arcane:latest", true);
     assert_eq!(code(&run(&f, &q, &port, &payload(&[("web", 1)])).await), "protected_in_project");
+    // arcane v3 (manager / agent, any registry), no docker.sock mount
+    let digest = format!("getarcaneapp/agent:v3.1.1@sha256:{}", "a".repeat(64));
+    for img in ["ghcr.io/getarcaneapp/manager:v3", digest.as_str(), "quay.io/getarcaneapp/manager:v3"] {
+        let f = demo();
+        f.add(3, PROJECT, "arc3", img, true);
+        assert_eq!(code(&run(&f, &q, &port, &payload(&[("web", 1)])).await), "protected_in_project", "{img}");
+    }
+    // look-alike namespace / unrelated image in the project: not protected
+    for img in ["evilgetarcaneapp/manager:v3", "busybox"] {
+        let f = demo();
+        f.add(3, PROJECT, "other", img, true);
+        assert_ne!(code(&run(&f, &q, &port, &payload(&[("web", 1)])).await), "protected_in_project", "{img}");
+    }
     // a docker.sock mounter
     let f = demo();
     f.add(3, PROJECT, "watch", "containrrr/watchtower", true);

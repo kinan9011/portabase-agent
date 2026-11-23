@@ -267,6 +267,24 @@ fn id(c: char) -> String {
 const AG: &str = "33333333-3333-4333-8333-333333333333";
 
 #[test]
+fn guard_protects_arcane_v3_images_without_socket_and_not_lookalikes() {
+    let digest = format!("getarcaneapp/agent:v3.1.1@sha256:{}", "a".repeat(64));
+    let protected_images = ["ghcr.io/getarcaneapp/manager:v3", digest.as_str(), "quay.io/getarcaneapp/manager:v3", "getarcaneapp/manager:v3", "docker.io/getarcaneapp/agent:v3"];
+    let unprotected_images = ["evilgetarcaneapp/manager:v3", "notgetarcaneapp/agent:v3", "ghcr.io/evilgetarcaneapp/manager:v3", "busybox"];
+    let mut all = Vec::new();
+    for (i, img) in protected_images.iter().chain(unprotected_images.iter()).enumerate() {
+        all.push(cf(&id((b'1' + i as u8) as char), &[&format!("c{i}")], img, &[]));
+    }
+    let p = protected_ids(&all, OWN, &[]);
+    for (i, img) in protected_images.iter().enumerate() {
+        assert!(p.contains(&id((b'1' + i as u8) as char)), "{img} must be protected");
+    }
+    for (i, img) in unprotected_images.iter().enumerate() {
+        assert!(!p.contains(&id((b'1' + (protected_images.len() + i) as u8) as char)), "{img} must NOT be protected");
+    }
+}
+
+#[test]
 fn guard_protects_by_full_id_and_never_touches_foreign_containers() {
     let render = json!({"services": {"web": {"container_name": "uptime-kuma"}}});
     let own = cf(OWN, &["agent"], "portabase-agent-fork:x", &[]);

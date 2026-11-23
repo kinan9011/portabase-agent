@@ -59,7 +59,7 @@ What the four tasks do (all signed, target-addressed, idempotent per `restore_id
 
 `compose.render.v1` is reported only on a restore target (`FORK_ALLOWED_PATH_ROOTS`, Docker socket) whose image is the **fork overlay** (`docker/fork/Dockerfile`: Docker Compose v5.4.0 pinned by SHA-256 per architecture, the build fails closed on a mismatch) and whose own container id / image id the agent can resolve.
 
-- `FORK_PROTECTED_CONTAINERS` — comma list of container names or 64-hex ids that `compose up` must never touch (in addition to the agent itself, Portabase / Arcane images and every container that mounts the Docker socket). An invalid entry disables the capability.
+- `FORK_PROTECTED_CONTAINERS` — comma list of container names or 64-hex ids that `compose up` must never touch (in addition to the agent itself, Portabase / Arcane images (`getarcaneapp/*` on any registry, incl. v3 `manager` and `agent`) and every container that mounts the Docker socket). An invalid entry disables the capability.
 - The agent refuses (`container_conflict`) to start a project whose name or `container_name`s collide with a container it does not own; it never stops, renames or recreates a foreign container.
 - Images are built **locally only** (`bash scripts/fork/build-image.sh`, `published: false`). Never `docker push` from this script; publishing is a manual owner step.
 - Private-registry images cannot be pulled (the agent has no registry credentials): `compose_failed`.

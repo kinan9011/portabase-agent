@@ -1,12 +1,12 @@
 name: Fork upstream check
 
-# Fork-only (W00). Weekly report of upstream commits not yet in this fork's main.
+# Fork-only (W00). Daily report of upstream commits not yet in this fork's main.
 # Read-only on code: never merges, never pushes, never deploys.
 # Only GITHUB_TOKEN is used (contents: read, issues: write). No other secrets.
 
 on:
   schedule:
-    - cron: "0 6 * * 1" # Mondays 06:00 UTC
+    - cron: "0 6 * * *" # daily 06:00 UTC
   workflow_dispatch:
 
 permissions: {}

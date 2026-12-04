@@ -12,3 +12,8 @@ c4062d796b80e0b61394f0bc7062938a678df1d1:docker-compose.yml:generic-api-key:29
 # (serverUrl http://localhost:8887, decoded and checked). Exact fingerprints only.
 4e096ecbc757eabd30b586034022d19e8e938dad:docker-compose.yml:generic-api-key:29
 3c907adaae156da52d6ffa144df4aeb3fddd53d7:docker-compose.yml:generic-api-key:29
+# W-SYNC 2026-12-04: three more upstream commits (1.27/1.28 "fix: refactoring", physical-backup work) carry the same public localhost DEV `EDGE_KEY` line 30
+# (serverUrl http://localhost:8887, decoded and checked; masterKey is the same public dev key as before). Exact fingerprints only.
+3c07c8e1001864ca0b75e2d233e40334cf941140:docker-compose.yml:generic-api-key:30
+dbd2b360f749bc7d2634deac7f482b6679101931:docker-compose.yml:generic-api-key:30
+fc1e6a7e46faac59f02bfe710cdff64920107fb3:docker-compose.yml:generic-api-key:30

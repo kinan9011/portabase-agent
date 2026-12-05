@@ -72,6 +72,36 @@ After a successful `restore_db` the staged plaintext PostgreSQL archives that ta
 - Images are built **locally only** (`bash scripts/fork/build-image.sh`, `published: false`). Never `docker push` from this script; publishing is a manual owner step.
 - Private-registry images cannot be pulled (the agent has no registry credentials): `compose_failed`.
 
+## Settle probe (#149) — `restore_settle_probe`
+
+Read-only task: wait a bounded settle window after `compose_up`, then report which containers of the restored compose project are up. It is a separate task type (not an extension of `compose_up`, which mutates and has a 30-minute deadline), so an agent without it answers `unsupported_type` and the dashboard never sends it without the capability.
+
+**Capability** `restore.settle-probe.v1`: reported exactly when `compose.render.v1` is (restore enabled and compose ok), directly after it; never by a runner. It IS part of the task's signed requires: `restore_settle_probe` → `["restore.target.v1", "compose.render.v1", "restore.settle-probe.v1"]`, and the type is targeted (its envelope must name this agent, like every restore-class type).
+
+**Payload**: the standard restore header (the same 12 keys as `compose_up`: `v`, `restore_id`, `plan_id`, `plan_hash`, `stack_id`, `rp_id`, `purpose`, `mode`, `host_role`, `approvals`, `workspace`, `project`, checked by the agent exactly like every restore task, including the project-name rule) plus a strict body (unknown key ⇒ `payload_invalid`):
+- `settle_seconds`: optional integer `0..=120`, default `30`.
+- `expected_services`: optional array of at most 64 distinct service names (`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`).
+
+The payload never carries a container id, path, command or docker argument.
+
+**Behaviour**: validate everything (any violation ⇒ `payload_invalid`, no wait, no Docker call); `ping` the daemon (down ⇒ `docker_unavailable`, before waiting); sleep `settle_seconds` (holds no file, lock or container, so a cancel or the 5-minute executor deadline just drops it; the lease heartbeat runs as for every long task); list containers and keep only those labelled with this `restore_id` + this agent + `com.docker.compose.project=<project>` and not helpers (the same ownership filter as `compose_up`; a foreign or production container is never read); inspect each (at most 64). It never starts, stops, restarts, creates or removes anything.
+
+**Result** (succeeded; closed shape, every key always present):
+```json
+{"project": "app", "settle_seconds": 30,
+ "services": [{"service": "web", "replica": 1, "state": "running", "health": "healthy", "restart_count": 0, "exit_code": null}],
+ "missing": ["worker"], "ignored": 0, "truncated": false, "all_up": false}
+```
+- `state`: `running | restarting | paused | created | exited | dead | removing`. `health`: `none | starting | healthy | unhealthy` (`none` = no healthcheck).
+- `restart_count`: integer clamped to `0..=1000000`. `exit_code`: integer, only for `exited` (else `null`). `replica`: compose container number `1..=999`, else `0`.
+- `services`: at most 64, sorted by (service, replica); `truncated` is `true` when the project had more. `missing`: the `expected_services` with no container (at most 64). `ignored`: containers that vanished before inspect or carried an unknown status/health/service label.
+- `all_up` is `true` only when nothing is missing, ignored or truncated, at least one container was reported, and every one is `running` with health `none` or `healthy`.
+- No container id, name, image, label, env, mount, command or log is ever returned. Result size is below 10 KiB.
+
+An unhealthy, restarting or exited service is a **succeeded** probe with an honest result, never a task failure. Failures use existing codes only: `payload_invalid`, `mode_unsupported` / `host_role_mismatch` / `approval_missing` (header policy), `docker_unavailable`, `restore_failed` (the daemon answered no), `not_in_project` with detail `no_containers` (no container of this restore in the project), `deadline_exceeded`.
+
+**Honesty rule**: a probe shows that the containers were up (and healthy, where they define a healthcheck) at one moment. It never proves that the restored data is correct, and the dashboard must not present it as "restore-tested".
+
 ## Stop-during-backup (quiesce) — W17b, ADR-007 A15
 
 The agent can stop selected containers of ONE compose project while the dashboard copies files / volumes, then start them again. **Off by default, three switches:**

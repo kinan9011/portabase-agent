@@ -92,10 +92,17 @@ fn codes_types_and_targeted_list_equal_the_dashboards() {
     assert_eq!(Code::RESTORE.iter().map(|c| c.as_str().to_string()).collect::<Vec<_>>(), v.codes);
     let mut got: Vec<_> = v.types.keys().cloned().collect();
     got.sort();
-    let mut want: Vec<_> = crate::fork::capabilities::TARGETED.iter().map(|s| s.to_string()).collect();
+    // #149: types the agent knows before the dashboard's shared vectors list them (D8 regenerates the vectors, then this list is emptied). Each must still be ABSENT
+    // from the vectors, so the exemption fails loudly the moment the dashboard catches up. Equality stays enforced for every other type.
+    const PENDING_DASHBOARD: [&str; 1] = ["restore_settle_probe"];
+    for p in PENDING_DASHBOARD {
+        assert!(!v.types.contains_key(p) && !v.targeted.iter().any(|t| t == p), "{p} is in the dashboard vectors now: drop it from PENDING_DASHBOARD");
+    }
+    let agent_targeted: Vec<String> = crate::fork::capabilities::TARGETED.iter().filter(|t| !PENDING_DASHBOARD.contains(*t)).map(|s| s.to_string()).collect();
+    let mut want = agent_targeted.clone();
     want.sort();
     assert_eq!(got, want);
-    assert_eq!(v.targeted, crate::fork::capabilities::TARGETED.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    assert_eq!(v.targeted, agent_targeted);
     for (t, req) in &v.types {
         assert_eq!(crate::fork::capabilities::task_requires(t).unwrap().iter().map(|s| s.to_string()).collect::<Vec<_>>(), *req, "{t}");
     }
@@ -270,6 +277,10 @@ pub(crate) struct FakeState {
     pub(crate) stopped_containers: Vec<String>,
     /// #158: volume / network names whose removal answers `ContainerConflict` (a container still holds them); the resource stays.
     pub(crate) in_use: std::collections::BTreeSet<String>,
+    /// #149: `ping` answers false / `containers` fails with this code / `inspect_state` answers `Ok(None)` (container vanished) for these ids.
+    pub(crate) ping_down: bool,
+    pub(crate) containers_err: Option<Code>,
+    pub(crate) vanished: std::collections::BTreeSet<String>,
 }
 pub(crate) struct Fake(pub(crate) Mutex<FakeState>);
 impl Fake {
@@ -280,7 +291,7 @@ impl Fake {
 #[async_trait]
 impl DockerOps for Fake {
     async fn ping(&self) -> bool {
-        true
+        !self.0.lock().unwrap().ping_down
     }
     async fn read_from_bind(&self, dir: &Path, file: &str) -> Result<Option<Vec<u8>>, Code> {
         Ok(if self.0.lock().unwrap().shared { std::fs::read(dir.join(file)).ok() } else { None })
@@ -377,7 +388,8 @@ impl DockerOps for Fake {
         s.check_out.pop_front().unwrap_or(Ok(super::docker_ops::CheckOut { code: 0, stdout: b"ok\n".to_vec() }))
     }
     async fn containers(&self) -> Result<Vec<super::docker_ops::ContainerFacts>, Code> {
-        Ok(self.0.lock().unwrap().containers.clone())
+        let s = self.0.lock().unwrap();
+        s.containers_err.map_or_else(|| Ok(s.containers.clone()), Err)
     }
     async fn stop_remove(&self, id: &str) -> Result<(), Code> {
         let mut s = self.0.lock().unwrap();
@@ -394,7 +406,11 @@ impl DockerOps for Fake {
         3
     }
     async fn inspect_state(&self, id: &str) -> Result<Option<super::docker_ops::CState>, Code> {
-        self.0.lock().unwrap().states.get(id).cloned().map(Some).ok_or(Code::DockerUnavailable)
+        let s = self.0.lock().unwrap();
+        if s.vanished.contains(id) {
+            return Ok(None);
+        }
+        s.states.get(id).cloned().map(Some).ok_or(Code::DockerUnavailable)
     }
     async fn stop_container(&self, id: &str, _t: u32) -> Result<(), Code> {
         let mut s = self.0.lock().unwrap();
@@ -1521,5 +1537,380 @@ mod verify_tests {
         let p = merge(test_header(&r, RID), json!({"manifest_sha256": r.v.stage_world.sha256, "checks": [], "volumes": [vol]}));
         let e = run_verify(&r, &ops, &p).await.unwrap_err();
         assert_eq!((e.code, e.artifact), (Code::ChecksumMismatch, Some(vol)));
+    }
+}
+
+// ---- #149: restore_settle_probe -------------------------------------------------------------------------------------------------------
+mod settle_tests {
+    use super::super::docker_ops::{CState, ContainerFacts, LABEL_HELPER};
+    use super::super::settle::{self, Svc};
+    use super::*;
+    use crate::fork::capabilities;
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    const TY: &str = "restore_settle_probe";
+    const SECRET_IMAGE: &str = "registry.example/secret-image:tag";
+    fn cid(n: usize) -> String {
+        format!("{n:064x}")
+    }
+    fn labels(rid: &str, agent: &str, project: &str, service: &str, n: &str) -> Labels {
+        let mut l = owner_labels(rid, agent);
+        l.insert("com.docker.compose.project".into(), project.into());
+        l.insert("com.docker.compose.service".into(), service.into());
+        l.insert("com.docker.compose.container-number".into(), n.into());
+        l
+    }
+    fn cs(status: &str, health: Option<&str>, restarts: i64, exit: Option<i64>) -> CState {
+        CState { status: status.into(), running: status == "running", health: health.map(Into::into), restart_count: restarts, stop_timeout: None, exit_code: exit }
+    }
+    /// Adds one of OUR containers (restore `RID`, project `app`) with its inspect state.
+    fn add(r: &Rig, f: &Fake, n: usize, service: &str, st: CState) {
+        let mut s = f.0.lock().unwrap();
+        s.containers.push(ContainerFacts { id: cid(n), names: vec![format!("secret-name-{n}")], image: SECRET_IMAGE.into(), labels: labels(RID, &r.env.agent_id, "app", service, "1"), running: st.running, ..Default::default() });
+        s.states.insert(cid(n), st);
+    }
+    fn payload(r: &Rig, extra: Value) -> Vec<u8> {
+        merge(header(r, RID), extra)
+    }
+    async fn go(r: &Rig, f: &Fake, extra: Value) -> R<Value> {
+        settle::run(&r.env, f, &task(TY), &payload(r, extra)).await
+    }
+    /// Everything the fake can record that would show a mutation.
+    fn mutations(f: &Fake) -> String {
+        let s = f.0.lock().unwrap();
+        format!("{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{}|{}", s.removed_containers, s.stopped_containers, s.events, s.checks, s.renders.len(), s.volumes.len(), s.networks.len(), s.wiped.len(), s.extracted.len(), s.puts.len())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn payload_matrix_is_refused_without_waiting_or_touching_docker() {
+        let r = rig(HostRole::Test, &[]);
+        let f = Fake::new();
+        add(&r, &f, 1, "web", cs("running", None, 0, None));
+        let long = "a".repeat(65);
+        let mut cases: Vec<(&str, Vec<u8>)> = vec![
+            ("settle 121", payload(&r, json!({"settle_seconds": 121}))),
+            ("settle -1", payload(&r, json!({"settle_seconds": -1}))),
+            ("settle string", payload(&r, json!({"settle_seconds": "30"}))),
+            ("settle float", payload(&r, json!({"settle_seconds": 1.5}))),
+            ("settle null-ish object", payload(&r, json!({"settle_seconds": {}}))),
+            ("65 expected", payload(&r, json!({"expected_services": (0..65).map(|i| format!("s{i}")).collect::<Vec<_>>()}))),
+            ("expected bad name", payload(&r, json!({"expected_services": ["web", "a b"]}))),
+            ("expected slash", payload(&r, json!({"expected_services": ["../etc"]}))),
+            ("expected empty name", payload(&r, json!({"expected_services": [""]}))),
+            ("expected duplicate", payload(&r, json!({"expected_services": ["web", "web"]}))),
+            ("expected not an array", payload(&r, json!({"expected_services": "web"}))),
+            ("unknown key container_id", payload(&r, json!({"container_id": cid(1)}))),
+            ("unknown key cmd", payload(&r, json!({"cmd": ["sh"]}))),
+            ("unknown key args", payload(&r, json!({"args": "--rm"}))),
+            ("unknown key path", payload(&r, json!({"path": "/etc"}))),
+            ("not an object", b"[]".to_vec()),
+            ("not json", b"{".to_vec()),
+        ];
+        // header violations: project grammar (uppercase, dot, too long, empty, workspace mismatch), version, a missing key
+        for (name, proj) in [("project uppercase", "App".to_string()), ("project dot", "a.b".to_string()), ("project 65 chars", long.clone()), ("project empty", String::new()), ("project slash", "a/b".to_string())] {
+            let mut h = header(&r, RID);
+            h["project"] = json!(proj);
+            cases.push((name, serde_json::to_vec(&h).unwrap()));
+        }
+        let mut h = header(&r, RID);
+        h["workspace"] = json!(format!("{}/restore/other", r.root.display()));
+        cases.push(("workspace does not end in project", serde_json::to_vec(&h).unwrap()));
+        let mut h = header(&r, RID);
+        h["v"] = json!(2);
+        cases.push(("header v2", serde_json::to_vec(&h).unwrap()));
+        let mut h = header(&r, RID);
+        h.as_object_mut().unwrap().remove("restore_id");
+        cases.push(("missing restore_id", serde_json::to_vec(&h).unwrap()));
+        let mut h = header(&r, RID);
+        h["restore_id"] = json!("not-a-uuid");
+        cases.push(("restore_id not a uuid", serde_json::to_vec(&h).unwrap()));
+        let t0 = Instant::now();
+        for (name, p) in &cases {
+            let e = settle::run(&r.env, &f, &task(TY), p).await.unwrap_err();
+            assert_eq!(e.code, Code::PayloadInvalid, "{name}");
+        }
+        assert_eq!(Instant::now() - t0, Duration::ZERO, "a refused payload never waits");
+        // header policy: a mirror header on a restore env, and a production env without the production approval
+        let mut h = header(&r, RID);
+        h["purpose"] = json!("mirror");
+        h["host_role"] = json!("runner");
+        h["mode"] = json!("new_stack");
+        h["project"] = json!("pbm-app");
+        h["workspace"] = json!(format!("{}/restore/pbm-app", r.root.display()));
+        assert_eq!(settle::run(&r.env, &f, &task(TY), &serde_json::to_vec(&h).unwrap()).await.unwrap_err().code, Code::ModeUnsupported);
+        let mut h = header(&r, RID);
+        h["host_role"] = json!("production");
+        assert_eq!(settle::run(&r.env, &f, &task(TY), &serde_json::to_vec(&h).unwrap()).await.unwrap_err().code, Code::HostRoleMismatch);
+        let rp = rig(HostRole::Production, &[]);
+        let mut h = header(&rp, RID);
+        h["approvals"] = json!([]);
+        assert_eq!(settle::run(&rp.env, &f, &task(TY), &serde_json::to_vec(&h).unwrap()).await.unwrap_err().code, Code::ApprovalMissing);
+        assert_eq!(Instant::now() - t0, Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn boundaries_are_accepted() {
+        let r = rig(HostRole::Test, &[]);
+        let f = Fake::new();
+        add(&r, &f, 1, "web", cs("running", None, 0, None));
+        let names: Vec<String> = (0..64).map(|i| format!("s{i}")).collect();
+        let v = go(&r, &f, json!({"settle_seconds": 120, "expected_services": names})).await.unwrap();
+        assert_eq!(v["settle_seconds"], 120);
+        assert_eq!(v["missing"].as_array().unwrap().len(), 64);
+        let v = go(&r, &f, json!({"settle_seconds": 0, "expected_services": ["a".repeat(128)]})).await.unwrap();
+        assert_eq!(v["missing"], json!(["a".repeat(128)]));
+        assert_eq!(go(&r, &f, json!({"expected_services": ["a".repeat(129)]})).await.unwrap_err().code, Code::PayloadInvalid);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn settle_wait_default_explicit_zero_and_cancel_safe() {
+        let r = rig(HostRole::Test, &[]);
+        let f = Fake::new();
+        add(&r, &f, 1, "web", cs("running", None, 0, None));
+        for (extra, secs) in [(json!({}), 30u64), (json!({"settle_seconds": 45}), 45), (json!({"settle_seconds": 0}), 0), (json!({"settle_seconds": 120}), 120)] {
+            let t0 = Instant::now();
+            let v = go(&r, &f, extra).await.unwrap();
+            assert_eq!(Instant::now() - t0, Duration::from_secs(secs));
+            assert_eq!(v["settle_seconds"], secs);
+        }
+        // cancel mid-wait (what the executor deadline does): nothing was touched, nothing is left behind
+        let before = mutations(&f);
+        let p = payload(&r, json!({"settle_seconds": 120}));
+        let cancelled = tokio::time::timeout(Duration::from_secs(10), settle::run(&r.env, &f, &task(TY), &p)).await;
+        assert!(cancelled.is_err(), "still waiting after 10 s");
+        assert_eq!(mutations(&f), before);
+        // the deadline leaves room for the longest settle plus the inspects
+        assert!(deadline_of(TY) >= Duration::from_secs(settle::MAX_SETTLE_SECONDS + 60));
+        assert_eq!(deadline_of(TY), DEADLINE_SETTLE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn docker_unreachable_fails_before_the_wait_and_errors_keep_their_code() {
+        let r = rig(HostRole::Test, &[]);
+        let f = Fake::new();
+        add(&r, &f, 1, "web", cs("running", None, 0, None));
+        f.0.lock().unwrap().ping_down = true;
+        let t0 = Instant::now();
+        assert_eq!(go(&r, &f, json!({"settle_seconds": 100})).await.unwrap_err().code, Code::DockerUnavailable);
+        assert_eq!(Instant::now() - t0, Duration::ZERO, "no wait when Docker is down");
+        f.0.lock().unwrap().ping_down = false;
+        for code in [Code::DockerUnavailable, Code::RestoreFailed] {
+            f.0.lock().unwrap().containers_err = Some(code);
+            assert_eq!(go(&r, &f, json!({"settle_seconds": 0})).await.unwrap_err().code, code);
+        }
+        f.0.lock().unwrap().containers_err = None;
+        f.0.lock().unwrap().states.clear(); // inspect answers an error
+        assert_eq!(go(&r, &f, json!({"settle_seconds": 0})).await.unwrap_err().code, Code::DockerUnavailable);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_containers_is_not_in_project_with_a_detail() {
+        let r = rig(HostRole::Test, &[]);
+        let f = Fake::new();
+        let e = go(&r, &f, json!({"settle_seconds": 0})).await.unwrap_err();
+        assert_eq!((e.code, e.detail.as_deref()), (Code::NotInProject, Some("no_containers")));
+        // only foreign / helper / other-project containers exist: still "no containers", and none of them is inspected or reported
+        let agent = r.env.agent_id.clone();
+        let mut foreign = Vec::new();
+        foreign.push(("other restore", labels(RID2, &agent, "app", "web", "1")));
+        foreign.push(("other agent", labels(RID, "00000000-0000-4000-8000-0000000000aa", "app", "web", "1")));
+        foreign.push(("other project", labels(RID, &agent, "prod", "web", "1")));
+        let mut helper = labels(RID, &agent, "app", "web", "1");
+        helper.insert(LABEL_HELPER.into(), "true".into());
+        foreign.push(("helper", helper));
+        foreign.push(("unlabelled", Labels::new()));
+        for (i, (_, l)) in foreign.into_iter().enumerate() {
+            let mut s = f.0.lock().unwrap();
+            s.containers.push(ContainerFacts { id: cid(100 + i), labels: l, running: true, ..Default::default() });
+            s.states.insert(cid(100 + i), cs("running", None, 0, None));
+        }
+        let e = go(&r, &f, json!({"settle_seconds": 0})).await.unwrap_err();
+        assert_eq!((e.code, e.detail.as_deref()), (Code::NotInProject, Some("no_containers")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn every_state_and_health_combination_is_shaped_and_only_ours_are_reported() {
+        let r = rig(HostRole::Test, &[]);
+        let f = Fake::new();
+        let states = ["running", "restarting", "paused", "created", "exited", "dead", "removing"];
+        let healths = [None, Some("starting"), Some("healthy"), Some("unhealthy")];
+        let mut n = 0;
+        for st in states {
+            for h in healths {
+                n += 1;
+                add(&r, &f, n, &format!("svc{n:02}"), cs(st, h, n as i64, Some(100 + n as i64)));
+            }
+        }
+        // a foreign container in the same project name (other restore) must not leak into the result
+        f.0.lock().unwrap().containers.push(ContainerFacts { id: cid(999), labels: labels(RID2, &r.env.agent_id, "app", "foreign", "1"), running: true, ..Default::default() });
+        let v = go(&r, &f, json!({"settle_seconds": 0})).await.unwrap();
+        let svcs = v["services"].as_array().unwrap();
+        assert_eq!(svcs.len(), 28);
+        let mut i = 0;
+        for st in states {
+            for h in healths {
+                i += 1;
+                let e = svcs.iter().find(|s| s["service"] == format!("svc{i:02}")).unwrap();
+                assert_eq!(e["state"], st);
+                assert_eq!(e["health"], h.unwrap_or("none"));
+                assert_eq!(e["restart_count"], i);
+                assert_eq!(e["replica"], 1);
+                assert_eq!(e["exit_code"], if st == "exited" { json!(100 + i) } else { Value::Null }, "exit code only for exited ({st})");
+            }
+        }
+        assert!(!svcs.iter().any(|s| s["service"] == "foreign"));
+        assert_eq!((v["all_up"].clone(), v["truncated"].clone(), v["ignored"].clone(), v["missing"].clone()), (json!(false), json!(false), json!(0), json!([])));
+        // closed shape: exact key sets, and nothing identifying anywhere in the serialised result
+        let mut top: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
+        top.sort();
+        assert_eq!(top, ["all_up", "ignored", "missing", "project", "services", "settle_seconds", "truncated"]);
+        for s in svcs {
+            let mut k: Vec<_> = s.as_object().unwrap().keys().cloned().collect();
+            k.sort();
+            assert_eq!(k, ["exit_code", "health", "replica", "restart_count", "service", "state"]);
+        }
+        let text = v.to_string();
+        for forbidden in [SECRET_IMAGE, "secret-name", &cid(1), "sha256", RID, "com.docker"] {
+            assert!(!text.contains(forbidden), "result leaks `{forbidden}`");
+        }
+    }
+
+    #[test]
+    fn all_up_truth_table() {
+        let svc = |state: &'static str, health: &'static str| Svc { service: "web".into(), replica: 1, state, health, restart_count: 0, exit_code: None };
+        let all_up = |s: &[Svc], miss: Vec<String>, ign: u32, tr: bool| settle::shape("app", 0, s, miss, ign, tr)["all_up"].clone();
+        let up = [svc("running", "none")];
+        assert_eq!(all_up(&up, vec![], 0, false), json!(true));
+        assert_eq!(all_up(&[svc("running", "healthy"), svc("running", "none")], vec![], 0, false), json!(true));
+        assert_eq!(all_up(&[], vec![], 0, false), json!(false), "nothing reported is never all_up");
+        assert_eq!(all_up(&up, vec!["db".into()], 0, false), json!(false), "missing");
+        assert_eq!(all_up(&up, vec![], 1, false), json!(false), "ignored");
+        assert_eq!(all_up(&up, vec![], 0, true), json!(false), "truncated");
+        for (s, h) in [("running", "starting"), ("running", "unhealthy"), ("restarting", "none"), ("paused", "none"), ("created", "none"), ("exited", "none"), ("dead", "none"), ("removing", "none")] {
+            assert_eq!(all_up(&[svc("running", "healthy"), svc(s, h)], vec![], 0, false), json!(false), "{s}/{h}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bounds_clamp_truncate_missing_and_ignored() {
+        let r = rig(HostRole::Test, &[]);
+        let f = Fake::new();
+        for n in 1..=70usize {
+            add(&r, &f, n, &format!("s{n:02}"), cs("running", Some("healthy"), 0, None));
+        }
+        let v = go(&r, &f, json!({"settle_seconds": 0, "expected_services": ["s01", "s70", "ghost"]})).await.unwrap();
+        assert_eq!(v["services"].as_array().unwrap().len(), settle::MAX_SERVICES);
+        assert_eq!((v["truncated"].clone(), v["all_up"].clone()), (json!(true), json!(false)));
+        assert_eq!(v["missing"], json!(["ghost"]), "a service beyond the cut-off is present, not missing");
+        assert_eq!(v["services"][0]["service"], "s01", "sorted by service");
+        // clamp, vanished, unknown status, unknown health, bad service label, bad replica label
+        let f = Fake::new();
+        add(&r, &f, 1, "big", cs("exited", None, 5_000_000, Some(i64::MAX)));
+        add(&r, &f, 2, "neg", cs("running", None, -4, Some(7)));
+        add(&r, &f, 3, "gone", cs("running", None, 0, None));
+        f.0.lock().unwrap().vanished.insert(cid(3));
+        add(&r, &f, 4, "weird", cs("hibernating", None, 0, None));
+        add(&r, &f, 5, "weirdh", cs("running", Some("meh"), 0, None));
+        add(&r, &f, 6, "ok", cs("running", None, 0, None));
+        f.0.lock().unwrap().containers.last_mut().unwrap().labels.insert("com.docker.compose.container-number".into(), "9999".into());
+        add(&r, &f, 7, "bad label!", cs("running", None, 0, None));
+        let v = go(&r, &f, json!({"settle_seconds": 0})).await.unwrap();
+        let by = |n: &str| v["services"].as_array().unwrap().iter().find(|s| s["service"] == n).cloned().unwrap();
+        assert_eq!((by("big")["restart_count"].clone(), by("big")["exit_code"].clone()), (json!(1_000_000), json!(i32::MAX)));
+        assert_eq!((by("neg")["restart_count"].clone(), by("neg")["exit_code"].clone()), (json!(0), Value::Null));
+        assert_eq!(by("ok")["replica"], 0, "an out-of-range replica label reads as 0");
+        assert_eq!(v["services"].as_array().unwrap().len(), 3);
+        assert_eq!(v["ignored"], 4);
+        assert_eq!(v["all_up"], false, "ignored containers make the probe not all_up");
+    }
+
+    /// Exactly `MAX_SERVICES` containers fit (not truncated); one more is cut to `MAX_SERVICES` and flagged.
+    #[tokio::test(start_paused = true)]
+    async fn truncation_boundary_is_exactly_the_service_cap() {
+        assert_eq!(settle::MAX_SERVICES, 64);
+        let r = rig(HostRole::Test, &[]);
+        for (count, truncated) in [(63usize, false), (64, false), (65, true)] {
+            let f = Fake::new();
+            for n in 1..=count {
+                add(&r, &f, n, &format!("s{n:02}"), cs("running", None, 0, None));
+            }
+            let v = go(&r, &f, json!({"settle_seconds": 0})).await.unwrap();
+            assert_eq!(v["services"].as_array().unwrap().len(), count.min(64), "{count} containers");
+            assert_eq!(v["truncated"], truncated, "{count} containers");
+            assert_eq!(v["all_up"], !truncated, "{count} containers: truncated is never all_up");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unhealthy_or_exited_service_is_a_successful_honest_probe() {
+        let r = rig(HostRole::Test, &[]);
+        let f = Fake::new();
+        add(&r, &f, 1, "web", cs("running", Some("unhealthy"), 3, None));
+        add(&r, &f, 2, "job", cs("exited", None, 0, Some(1)));
+        let v = go(&r, &f, json!({"settle_seconds": 0, "expected_services": ["web", "job", "db"]})).await.unwrap();
+        assert_eq!(v["all_up"], false);
+        assert_eq!(v["missing"], json!(["db"]));
+        assert_eq!(v["project"], "app");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_probe_never_mutates_and_only_lists_and_inspects() {
+        let r = rig(HostRole::Test, &[]);
+        let f = Fake::new();
+        for n in 1..=3 {
+            add(&r, &f, n, &format!("s{n}"), cs(if n == 2 { "exited" } else { "running" }, None, 0, Some(1)));
+        }
+        let before = mutations(&f);
+        let before_containers: Vec<_> = f.0.lock().unwrap().containers.iter().map(|c| (c.id.clone(), c.running)).collect();
+        go(&r, &f, json!({"settle_seconds": 5})).await.unwrap();
+        assert_eq!(mutations(&f), before);
+        assert_eq!(f.0.lock().unwrap().containers.iter().map(|c| (c.id.clone(), c.running)).collect::<Vec<_>>(), before_containers, "nothing started, stopped or removed");
+        // source pin: the probe's whole Docker surface is these three calls
+        let src = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fork/restore/settle.rs")).unwrap();
+        let code = &src;
+        let mut calls: Vec<String> = code.match_indices("ops.").map(|(i, _)| code[i + 4..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect()).collect();
+        calls.sort();
+        calls.dedup();
+        assert_eq!(calls, ["containers", "inspect_state", "ping"]);
+        for forbidden in ["Command", "std::fs", "tokio::fs", "stop_container", "start_container", "stop_remove", "remove_", "create_", "helper_", "render("] {
+            assert!(!code.lines().filter(|l| !l.trim_start().starts_with("//")).any(|l| l.contains(forbidden)), "settle.rs must not touch `{forbidden}`");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restore_execute_routes_the_new_type_and_still_refuses_unknown_ones() {
+        let r = rig(HostRole::Test, &[]);
+        let f = Fake::new();
+        add(&r, &f, 1, "web", cs("running", None, 0, None));
+        let p = payload(&r, json!({"settle_seconds": 0}));
+        let v = execute(&r.env, &f, &r.pins, &task(TY), &p).await.unwrap();
+        assert_eq!(v["services"][0]["service"], "web");
+        assert_eq!(execute(&r.env, &f, &r.pins, &task("restore_settle_probe2"), &p).await.unwrap_err().code, Code::PayloadInvalid);
+    }
+
+    #[test]
+    fn capability_task_requires_and_targeting() {
+        assert_eq!(capabilities::SETTLE_PROBE, "restore.settle-probe.v1");
+        for bits in 0..16u8 {
+            let (restore, compose, quiesce, test) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0);
+            let caps = capabilities::reported(restore, compose, quiesce, test);
+            let c = caps.iter().position(|c| c == "compose.render.v1");
+            let s = caps.iter().position(|c| c == "restore.settle-probe.v1");
+            assert_eq!(s.is_some(), restore && compose, "{bits}: settle-probe exactly with compose.render.v1");
+            assert_eq!(s.is_some(), c.is_some());
+            if let (Some(c), Some(s)) = (c, s) {
+                assert_eq!(s, c + 1, "{bits}: directly after compose.render.v1");
+            }
+        }
+        for running_mirror in [false, true] {
+            assert!(!capabilities::runner_reported(running_mirror).iter().any(|c| c == "restore.settle-probe.v1"), "never by a runner");
+        }
+        assert_eq!(capabilities::task_requires(TY), Some(&[capabilities::RESTORE_TARGET, capabilities::COMPOSE_RENDER, capabilities::SETTLE_PROBE][..]));
+        assert!(capabilities::is_targeted(TY), "must name this agent");
+        assert!(!capabilities::is_runner_only(TY) && !capabilities::is_common(TY) && !capabilities::is_mirror(TY), "a runner refuses it (role_forbidden)");
+        // the capability grammar the dashboard enforces
+        let re = |s: &str| s.split('.').count() >= 3 && s.rsplit('.').next().is_some_and(|v| v.starts_with('v')) && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.');
+        assert!(re(capabilities::SETTLE_PROBE));
     }
 }

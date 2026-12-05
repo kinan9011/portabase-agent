@@ -48,7 +48,7 @@ impl Fake {
         let full = id(n);
         let labels = HashMap::from([(plan::PROJECT_LABEL.to_string(), project.to_string()), (plan::SERVICE_LABEL.to_string(), service.to_string())]);
         s.containers.push(ContainerFacts { id: full.clone(), names: vec![format!("{project}-{service}-1")], image: image.into(), labels, mounts_docker_sock: false, running, ..Default::default() });
-        s.states.insert(full.clone(), CState { status: if running { "running" } else { "exited" }.into(), running, health: None, restart_count: 0, stop_timeout: None });
+        s.states.insert(full.clone(), CState { status: if running { "running" } else { "exited" }.into(), running, health: None, restart_count: 0, stop_timeout: None, exit_code: None });
         full
     }
     fn label(&self, n: u8, k: &str, v: &str) {
@@ -245,7 +245,7 @@ async fn refuses_foreign_ambiguous_changed_replica_unstable_restore_owned() {
     dup.replace_range(40..42, "ff");
     let labels = f.0.lock().unwrap().containers[0].labels.clone();
     f.0.lock().unwrap().containers.push(ContainerFacts { id: dup.clone(), names: vec!["dup".into()], image: "x".into(), labels, mounts_docker_sock: false, running: true, ..Default::default() });
-    f.0.lock().unwrap().states.insert(dup, CState { status: "running".into(), running: true, health: None, restart_count: 0, stop_timeout: None });
+    f.0.lock().unwrap().states.insert(dup, CState { status: "running".into(), running: true, health: None, restart_count: 0, stop_timeout: None, exit_code: None });
     assert_eq!(code(&run(&f, &q, &port, &payload(&[("web", 1)])).await), "container_changed");
     // replica of a selected service running but not listed
     let f = demo();

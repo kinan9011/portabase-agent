@@ -11,6 +11,9 @@ pub const RESTORE_TARGET: &str = "restore.target.v1";
 /// W17-ii: `compose_render` / `restore_db` / `compose_up` (sandboxed render, agent-side policy re-check, D29 guard). Reported only when restore is enabled AND the
 /// agent knows its own container + image, runs the pinned Compose CLI and loaded its embedded rule file (E17); never without them.
 pub const COMPOSE_RENDER: &str = "compose.render.v1";
+/// #149: `restore_settle_probe` (wait N seconds, then READ-ONLY report of the restored compose project's containers). Reported exactly when `COMPOSE_RENDER` is (restore enabled + compose ok),
+/// never without it and never by a runner. Unlike `TEST_RESTORE_VOLUME_SCAN` this gates a whole new task type, so it IS part of that type's `task_requires` (and the signed envelope `requires`).
+pub const SETTLE_PROBE: &str = "restore.settle-probe.v1";
 
 /// W17b: composite `quiesce` (stop → capture window → start, journaled, agent-local deadline) and the journal-bound `quiesce_start`. Reported ONLY when the host
 /// owner opted in (`FORK_QUIESCE_ENABLED=true` on the agent), Docker answers, the agent knows its own container id and `FORK_PROTECTED_CONTAINERS` is valid.
@@ -55,7 +58,7 @@ pub fn runner_reported(mirror_ok: bool) -> Vec<String> {
 }
 
 /// Task types whose envelope MUST name this agent in `target_agent_id` (ADR-007 D8b). Mirrors the dashboard's `TARGETED_TASK_TYPES`.
-pub const TARGETED: &[&str] = &["restore_probe", "restore_stage", "restore_apply", "restore_cleanup", "compose_render", "restore_db", "compose_up", "quiesce", "quiesce_start", "restore_verify", "runner_probe", "mirror_probe", "mirror_stage", "mirror_apply", "mirror_render", "mirror_finalize", "mirror_db", "mirror_up", "mirror_check", "mirror_wipe", "mirror_stop", "mirror_route"];
+pub const TARGETED: &[&str] = &["restore_probe", "restore_stage", "restore_apply", "restore_cleanup", "compose_render", "restore_db", "compose_up", "quiesce", "quiesce_start", "restore_verify", "restore_settle_probe", "runner_probe", "mirror_probe", "mirror_stage", "mirror_apply", "mirror_render", "mirror_finalize", "mirror_db", "mirror_up", "mirror_check", "mirror_wipe", "mirror_stop", "mirror_route"];
 pub fn is_targeted(task_type: &str) -> bool {
     TARGETED.contains(&task_type)
 }
@@ -66,6 +69,7 @@ pub fn reported(restore_ok: bool, compose_ok: bool, quiesce_ok: bool, test_resto
         v.push(RESTORE_TARGET.to_string());
         if compose_ok {
             v.push(COMPOSE_RENDER.to_string());
+            v.push(SETTLE_PROBE.to_string());
         }
         if test_restore_ok {
             v.push(TEST_RESTORE.to_string());
@@ -86,6 +90,7 @@ pub fn task_requires(task_type: &str) -> Option<&'static [&'static str]> {
         "restore_probe" | "restore_stage" | "restore_apply" | "restore_cleanup" => Some(&[RESTORE_TARGET]),
         "compose_render" | "restore_db" | "compose_up" => Some(&[RESTORE_TARGET, COMPOSE_RENDER]),
         "restore_verify" => Some(&[RESTORE_TARGET, TEST_RESTORE]),
+        "restore_settle_probe" => Some(&[RESTORE_TARGET, COMPOSE_RENDER, SETTLE_PROBE]),
         "quiesce" | "quiesce_start" => Some(&[QUIESCE]),
         "runner_probe" => Some(&[RUNNER]),
         "mirror_probe" | "mirror_stage" | "mirror_apply" | "mirror_render" | "mirror_finalize" | "mirror_db" | "mirror_up" | "mirror_check" | "mirror_wipe" | "mirror_stop" | "mirror_route" => Some(&[RUNNER, MIRROR]),

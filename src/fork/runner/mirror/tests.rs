@@ -721,7 +721,7 @@ fn mirror_container(id: &str, service: &str, running: bool) -> ContainerFacts {
     ContainerFacts { id: format!("{:0<64}", format!("c0ffee{id}")), names: vec![format!("{PROJECT}-{service}-1")], image: "postgres:17".into(), labels, mounts_docker_sock: false, running, ..Default::default() }
 }
 fn state(running: bool, health: Option<&str>) -> CState {
-    CState { status: if running { "running" } else { "exited" }.into(), running, health: health.map(Into::into), restart_count: 0, stop_timeout: None }
+    CState { status: if running { "running" } else { "exited" }.into(), running, health: health.map(Into::into), restart_count: 0, stop_timeout: None, exit_code: None }
 }
 fn up_payload(w: &MW, sha: &str, volumes: Value) -> Vec<u8> {
     w.payload(json!({"final_sha256": sha, "volumes": volumes}))

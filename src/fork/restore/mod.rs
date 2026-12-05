@@ -10,6 +10,7 @@ pub mod journal;
 pub mod manifest;
 pub mod paths;
 pub mod probe;
+pub mod settle;
 pub mod stage;
 pub mod sweep;
 pub mod workspace;
@@ -244,6 +245,8 @@ pub const DEADLINE_APPLY: Duration = Duration::from_secs(60 * 60);
 pub const DEADLINE_CLEANUP: Duration = Duration::from_secs(10 * 60);
 /// W-TR: engine integrity checks of a test restore (`pg_restore -f /dev/null` reads every data block).
 pub const DEADLINE_VERIFY: Duration = Duration::from_secs(60 * 60);
+/// #149: settle window (≤ 120 s) + one list + ≤ 64 inspects, with a wide margin.
+pub const DEADLINE_SETTLE: Duration = Duration::from_secs(5 * 60);
 
 pub fn deadline_of(task_type: &str) -> Duration {
     match task_type {
@@ -251,6 +254,7 @@ pub fn deadline_of(task_type: &str) -> Duration {
         "restore_stage" => DEADLINE_STAGE,
         "restore_apply" => DEADLINE_APPLY,
         "restore_verify" => DEADLINE_VERIFY,
+        "restore_settle_probe" => DEADLINE_SETTLE,
         _ => DEADLINE_CLEANUP,
     }
 }
@@ -499,6 +503,7 @@ pub async fn execute(env: &RestoreEnv, ops: &dyn DockerOps, pins: &[Pin], t: &Ta
         "restore_apply" => apply::run_apply(env, ops, pins, t, payload).await,
         "restore_cleanup" => apply::run_cleanup(env, ops, t, payload).await,
         "restore_verify" => integrity::run(env, ops, pins, t, payload).await,
+        "restore_settle_probe" => settle::run(env, ops, t, payload).await,
         _ => Err(Failure::from(Code::PayloadInvalid)),
     }
 }

@@ -37,6 +37,8 @@ pub struct CState {
     pub health: Option<String>,
     pub restart_count: i64,
     pub stop_timeout: Option<i64>,
+    /// #149: exit code of the last run (`None` = the daemon reported none). Only the settle probe reads it, and only for an exited container.
+    pub exit_code: Option<i64>,
 }
 
 /// The sandboxed `docker-compose config` helper (W17-ii E3). `image` = the agent's OWN image id; `cmd` is the closed argument list; `env` = payload pairs only.
@@ -496,6 +498,7 @@ mod real {
                         health: st.health.and_then(|h| h.status).map(|s| s.to_string()).filter(|s| !s.is_empty() && s != "none"),
                         restart_count: c.restart_count.unwrap_or(0),
                         stop_timeout: c.config.and_then(|c| c.stop_timeout),
+                        exit_code: st.exit_code,
                     }))
                 }
                 Err(bollard::errors::Error::DockerResponseServerError { status_code: 404, .. }) => Ok(None),

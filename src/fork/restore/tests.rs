@@ -940,6 +940,28 @@ mod channel_level {
         assert!(!capabilities::reported(false, true, false, false).iter().any(|c| c == "compose.render.v1"));
     }
 
+    /// #164: `test-restore.volume-scan.v1` is reported exactly when `test-restore.v1` is, right after it, and is never part of a task's `requires`.
+    #[test]
+    fn volume_scan_capability_is_reported_exactly_with_test_restore() {
+        assert_eq!(capabilities::TEST_RESTORE_VOLUME_SCAN, "test-restore.volume-scan.v1");
+        for bits in 0..16u8 {
+            let (restore, compose, quiesce, test) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0);
+            let caps = capabilities::reported(restore, compose, quiesce, test);
+            let tr = caps.iter().position(|c| c == "test-restore.v1");
+            let vs = caps.iter().position(|c| c == "test-restore.volume-scan.v1");
+            assert_eq!(tr.is_some(), restore && test, "{bits}: test-restore.v1 only with restore + checkers");
+            assert_eq!(vs.is_some(), tr.is_some(), "{bits}: volume-scan iff test-restore");
+            if let (Some(t), Some(v)) = (tr, vs) {
+                assert_eq!(v, t + 1, "{bits}: volume-scan directly after test-restore");
+            }
+        }
+        assert!(!capabilities::reported(false, false, false, true).iter().any(|c| c == "test-restore.volume-scan.v1"), "no restore => no volume-scan");
+        assert_eq!(capabilities::task_requires("restore_verify"), Some(&[capabilities::RESTORE_TARGET, capabilities::TEST_RESTORE][..]));
+        for t in ["noop", "pin_add", "pin_revoke", "rotate_credential", "restore_probe", "restore_stage", "restore_apply", "restore_cleanup", "compose_render", "restore_db", "compose_up", "restore_verify", "quiesce", "quiesce_start", "runner_probe", "mirror_probe", "mirror_stage", "mirror_apply", "mirror_render", "mirror_finalize", "mirror_db", "mirror_up", "mirror_check", "mirror_wipe", "mirror_stop", "mirror_route"] {
+            assert!(!capabilities::task_requires(t).unwrap().contains(&capabilities::TEST_RESTORE_VOLUME_SCAN), "{t}");
+        }
+    }
+
     #[tokio::test]
     async fn long_tasks_heartbeat_and_the_deadline_cuts_them_off() {
         use crate::fork::exec::{Ended, run_with_heartbeat_every};

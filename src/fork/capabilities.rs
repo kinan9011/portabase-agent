@@ -19,6 +19,9 @@ pub const QUIESCE: &str = "quiesce.v1";
 /// W-TR: `restore_verify` (engine integrity check of staged data in a no-network helper, ADR-007 A16). Reported only when restore is enabled AND this image
 /// has the checkers (`sqlite3`, `pg_restore`): otherwise the dashboard refuses to schedule test restores for this agent.
 pub const TEST_RESTORE: &str = "test-restore.v1";
+/// #164: `restore_verify` accepts the optional `volumes` list and scans staged volume archives for SQLite files. Reported exactly when `TEST_RESTORE` is (same conditions),
+/// never without it and never by a runner. The dashboard sends `volumes` only to an agent reporting both. Deliberately NOT in `task_requires`: it stays out of the signed envelope `requires`.
+pub const TEST_RESTORE_VOLUME_SCAN: &str = "test-restore.volume-scan.v1";
 
 /// W21 (ADR-008): the mirror RUNNER role. Reported ONLY when `FORK_HOST_ROLE=runner`, Docker answers and the helper image resolves. A runner reports
 /// no restore / compose / quiesce / test-restore / plaintext-hash capability (it takes no backups and restores no production data).
@@ -66,6 +69,7 @@ pub fn reported(restore_ok: bool, compose_ok: bool, quiesce_ok: bool, test_resto
         }
         if test_restore_ok {
             v.push(TEST_RESTORE.to_string());
+            v.push(TEST_RESTORE_VOLUME_SCAN.to_string());
         }
     }
     if quiesce_ok {

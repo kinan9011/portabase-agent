@@ -47,6 +47,11 @@ struct MCase {
     min_sequence: Option<u64>,
 }
 #[derive(Deserialize, Clone)]
+struct MV2 {
+    pin: VPin,
+    cases: Vec<MCase>,
+}
+#[derive(Deserialize, Clone)]
 pub(crate) struct StageWorld {
     pub(crate) json: String,
     pub(crate) sig_b64: String,
@@ -71,6 +76,7 @@ pub(crate) struct RV {
     pub(crate) cases: Vec<EnvCase>,
     pub(crate) payload_cases: Vec<PCase>,
     pub(crate) manifests: Vec<MCase>,
+    manifests_v2: MV2,
     pub(crate) stage_world: StageWorld,
 }
 pub(crate) fn rv() -> RV {
@@ -135,6 +141,102 @@ fn manifest_vectors() {
     let t = &v.cases[0];
     let sig = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &t.signature).unwrap();
     assert!(!crate::fork::crypto::verify_manifest(&pins[0], t.envelope.as_bytes(), &sig));
+}
+
+#[test]
+fn manifest_v2_vectors() {
+    let v = rv();
+    let pins = vec![parse_pin(&v.manifests_v2.pin.kid, &v.manifests_v2.pin.pem).unwrap()];
+    let mut seen = std::collections::BTreeSet::new();
+    for c in &v.manifests_v2.cases {
+        let sig = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &c.sig_b64).unwrap();
+        let r = manifest::verify(c.json.as_bytes(), &sig, &pins, &manifest::Expect { rp_id: &c.rp_id, stack_id: &c.stack_id, sequence: Some(c.sequence), sha256: &c.manifest_sha256, min_sequence: c.min_sequence });
+        seen.insert(c.expect.clone());
+        match (c.expect.as_str(), r) {
+            ("ok", Ok(_)) => {}
+            (code, Err(f)) => assert_eq!(f.code.as_str(), code, "{}", c.name),
+            (e, g) => panic!("{}: expected {e}, got {:?}", c.name, g.map(|_| ())),
+        }
+    }
+    assert!(v.manifests_v2.cases.len() >= 20);
+    assert_eq!(seen.into_iter().collect::<Vec<_>>(), ["manifest_invalid", "manifest_signature", "manifest_unknown_kid", "ok"]);
+}
+
+/// Unsigned documents against an empty pin set: a document that survives parse + version/bounds ends at `manifest_unknown_kid` (the next step), a rejected one at `manifest_invalid`.
+#[test]
+fn manifest_v2_matrix_beyond_the_vectors() {
+    let v = rv();
+    let case = |n: &str| serde_json::from_str::<Value>(&v.manifests_v2.cases.iter().chain(&v.manifests).find(|c| c.name == n).unwrap().json).unwrap();
+    let code = |m: &Value| manifest::verify(m.to_string().as_bytes(), b"", &[], &manifest::Expect { rp_id: "", stack_id: "", sequence: None, sha256: "", min_sequence: None }).map(|_| ()).unwrap_err().code;
+    let (v2, v1) = (case("v2_valid"), case("valid"));
+    let (ok, bad) = (Code::ManifestUnknownKid, Code::ManifestInvalid);
+    assert_eq!(code(&v2), ok);
+    assert_eq!(code(&v1), ok);
+    // an artifact key / the top-level key: missing, wrong type
+    for k in ["resource_key", "original_path"] {
+        let mut m = v2.clone();
+        m["artifacts"][0].as_object_mut().unwrap().remove(k);
+        assert_eq!(code(&m), bad, "missing {k}");
+        let mut m = v2.clone();
+        m["artifacts"][0][k] = Value::from(7);
+        assert_eq!(code(&m), bad, "number {k}");
+        let mut m = v2.clone();
+        m["artifacts"][1][k] = Value::Null;
+        assert_eq!(code(&m), ok, "null {k}");
+    }
+    let mut m = v2.clone();
+    m.as_object_mut().unwrap().remove("compose_sha256");
+    assert_eq!(code(&m), bad, "missing compose_sha256");
+    for (h, want) in [(Value::from(7), bad), (Value::from("A".repeat(64)), bad), (Value::from("a".repeat(63)), bad), (Value::from("a".repeat(65)), bad), (Value::from("a".repeat(64)), ok), (Value::Null, ok)] {
+        let mut m = v2.clone();
+        m["compose_sha256"] = h.clone();
+        assert_eq!(code(&m), want, "compose_sha256 {h}");
+    }
+    // bounds in UTF-16 code units: resource_key 1..=256, original_path <= 1024
+    let astral = "\u{1F600}"; // 1 code point, 2 UTF-16 units
+    let units: Vec<(&str, String, Code)> = vec![
+        ("resource_key", String::new(), bad),
+        ("resource_key", "k".into(), ok),
+        ("resource_key", "k".repeat(256), ok),
+        ("resource_key", "k".repeat(257), bad),
+        ("resource_key", astral.repeat(128), ok),
+        ("resource_key", astral.repeat(129), bad),
+        ("original_path", String::new(), ok),
+        ("original_path", "p".repeat(1024), ok),
+        ("original_path", "p".repeat(1025), bad),
+        ("original_path", astral.repeat(512), ok),
+        ("original_path", astral.repeat(513), bad),
+    ];
+    for (k, val, want) in units {
+        let mut m = v2.clone();
+        m["artifacts"][0][k] = Value::from(val.clone());
+        assert_eq!(code(&m), want, "{k} units={}", val.encode_utf16().count());
+    }
+    // version gate and per-version strictness
+    for ver in [Value::from(0), Value::from(3), Value::from("2"), Value::from(1.5)] {
+        let mut m = v2.clone();
+        m["manifest_version"] = ver.clone();
+        assert_eq!(code(&m), bad, "version {ver}");
+    }
+    let mut m = v2.clone();
+    m["manifest_version"] = Value::from(1); // v2 keys under version 1
+    assert_eq!(code(&m), bad);
+    let mut m = v1.clone();
+    m["manifest_version"] = Value::from(2); // v1 body under version 2 (v2 keys missing)
+    assert_eq!(code(&m), bad);
+    let mut m = v1.clone();
+    m["compose_sha256"] = Value::Null;
+    assert_eq!(code(&m), bad, "v1 + compose_sha256");
+    for k in ["resource_key", "original_path"] {
+        let mut m = v1.clone();
+        m["artifacts"][0][k] = Value::Null;
+        assert_eq!(code(&m), bad, "v1 + {k}");
+    }
+    // unknown keys stay rejected in both versions
+    for mut m in [v1.clone(), v2.clone()] {
+        m["artifacts"][0]["extra"] = Value::Null;
+        assert_eq!(code(&m), bad);
+    }
 }
 
 // ---- fake Docker -----------------------------------------------------------------------------------------------------------------------

@@ -4,7 +4,7 @@
 //! the exact bytes (A1 rule), the dashboard checked canonical form before it enqueued.
 use super::{Code, R};
 use crate::fork::crypto::{Pin, sha256_hex, verify_manifest};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 pub const MAX_BYTES: usize = 2 * 1024 * 1024;
@@ -22,6 +22,11 @@ pub enum ArchiveKind {
 pub enum DumpFormat {
     PgCustom,
     PgDirectory,
+}
+
+/// v2 "required but nullable" key: outer `None` = key absent, `Some(None)` = present `null`, `Some(Some(s))` = present string. Plain `Option` cannot tell the two apart.
+fn present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(d).map(Some)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -44,6 +49,11 @@ pub struct Artifact {
     pub plaintext_size: Option<u64>,
     pub plaintext_hash_source: String,
     pub required: bool,
+    /// v2 only (#139, reader side): signed data, parsed and bounds-checked, NOT to be used before an allow-list exists.
+    #[serde(default, deserialize_with = "present")]
+    pub resource_key: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    pub original_path: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -66,6 +76,7 @@ pub struct Rp {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[allow(dead_code)]
+/// Reads manifest v1 AND v2 (the name is kept for the consumers). v1 must not carry the v2-only keys, v2 must carry all of them (see `verify`).
 pub struct ManifestV1 {
     pub manifest_version: u8,
     pub kid: String,
@@ -74,6 +85,9 @@ pub struct ManifestV1 {
     pub artifacts: Vec<Artifact>,
     /// Kept opaque (it is signed; the engine reads nothing from it in W17-i).
     pub inventory: Option<Value>,
+    /// v2 only (#139): same rules as the artifact v2 keys.
+    #[serde(default, deserialize_with = "present")]
+    pub compose_sha256: Option<Option<String>>,
 }
 
 /// What the artifact is, from the VERIFIED manifest only (engine + format), never from the payload.
@@ -113,19 +127,36 @@ fn hex64(s: &str) -> bool {
     super::is_hex64(s)
 }
 
-/// Order: size → strict parse → pinned kid → signature → bound hash → RP / stack / sequence → floor. Fail closed; the code says WHY, never what was inside.
+/// Length in UTF-16 code units: zod `.max(n)` on the dashboard counts those, `.chars().count()` (code points) would be laxer for astral characters, so Rust must never be laxer than the TS reader.
+fn u16_len(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+/// Per-version strictness of the v2-only keys (#139). v1: none may be present. v2: all present (nullable), with the dashboard's bounds.
+fn v2_keys_ok(m: &ManifestV1) -> bool {
+    if m.manifest_version == 1 {
+        return m.compose_sha256.is_none() && m.artifacts.iter().all(|a| a.resource_key.is_none() && a.original_path.is_none());
+    }
+    m.compose_sha256.as_ref().is_some_and(|c| c.as_deref().is_none_or(hex64))
+        && m.artifacts.iter().all(|a| {
+            a.resource_key.as_ref().is_some_and(|k| k.as_deref().is_none_or(|k| (1..=256).contains(&u16_len(k))))
+                && a.original_path.as_ref().is_some_and(|p| p.as_deref().is_none_or(|p| u16_len(p) <= 1024))
+        })
+}
+
+/// Order: size → strict parse → version / bounds → pinned kid → signature → bound hash → RP / stack / sequence → floor. Fail closed; the code says WHY, never what was inside.
 pub fn verify(bytes: &[u8], sig: &[u8], pins: &[Pin], e: &Expect) -> R<ManifestV1> {
     if bytes.len() > MAX_BYTES {
         return Err(Code::ManifestInvalid.into());
     }
     let m: ManifestV1 = serde_json::from_slice(bytes).map_err(|_| super::Failure::from(Code::ManifestInvalid))?;
-    if m.manifest_version != 1 || m.artifacts.len() > MAX_ARTIFACTS || m.kid.len() != 12 {
+    if !matches!(m.manifest_version, 1 | 2) || m.artifacts.len() > MAX_ARTIFACTS || m.kid.len() != 12 {
         return Err(Code::ManifestInvalid.into());
     }
     let bad = m.artifacts.iter().any(|a| {
         a.source_name.is_empty() || a.source_name.len() > 256 || [&a.ciphertext_sha256, &a.plaintext_sha256].iter().any(|h| h.as_deref().is_some_and(|h| !hex64(h)))
     });
-    if bad {
+    if bad || !v2_keys_ok(&m) {
         return Err(Code::ManifestInvalid.into());
     }
     let Some(pin) = pins.iter().find(|p| p.kid == m.kid) else { return Err(Code::ManifestUnknownKid.into()) };

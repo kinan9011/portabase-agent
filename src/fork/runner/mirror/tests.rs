@@ -718,7 +718,7 @@ fn mirror_container(id: &str, service: &str, running: bool) -> ContainerFacts {
     let mut labels = owner_labels(RID, "11111111-1111-4111-8111-111111111111");
     labels.insert("com.docker.compose.project".into(), PROJECT.into());
     labels.insert("com.docker.compose.service".into(), service.into());
-    ContainerFacts { id: format!("{:0<64}", format!("c0ffee{id}")), names: vec![format!("{PROJECT}-{service}-1")], image: "postgres:17".into(), labels, mounts_docker_sock: false, running }
+    ContainerFacts { id: format!("{:0<64}", format!("c0ffee{id}")), names: vec![format!("{PROJECT}-{service}-1")], image: "postgres:17".into(), labels, mounts_docker_sock: false, running, ..Default::default() }
 }
 fn state(running: bool, health: Option<&str>) -> CState {
     CState { status: if running { "running" } else { "exited" }.into(), running, health: health.map(Into::into), restart_count: 0, stop_timeout: None }

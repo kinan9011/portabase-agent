@@ -25,6 +25,22 @@ pub fn staged_file(ws: &Workspace, index: usize) -> PathBuf {
     ws.stage().join(format!("a{index}.tar.gz"))
 }
 
+/// #150: delete the staged plaintext archives a successful task consumed. Only `<stage>/a<index>.tar.gz` of the given indices, only a regular file
+/// (`symlink_metadata`: a symlink or directory is never followed or unlinked), no recursion. Returns (removed, indices that could not be removed);
+/// a missing file is nothing to do. Never an error: the caller's task already succeeded.
+pub fn remove_consumed(ws: &Workspace, indices: &[usize]) -> (usize, Vec<usize>) {
+    let (mut removed, mut failed) = (0, Vec::new());
+    for &i in indices {
+        let f = staged_file(ws, i);
+        match std::fs::symlink_metadata(&f) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(m) if m.file_type().is_file() && std::fs::remove_file(&f).is_ok() => removed += 1,
+            _ => failed.push(i),
+        }
+    }
+    (removed, failed)
+}
+
 /// Ciphertext overhead bound: 28 bytes per 16 MiB chunk + header; `size/64` is generous, +1 MiB for the header line.
 fn cap_of(plain: u64) -> u64 {
     plain + plain / 64 + 1024 * 1024
@@ -166,4 +182,25 @@ pub fn write_0600(path: &Path, data: &[u8]) -> R<()> {
     use std::os::unix::fs::OpenOptionsExt;
     let mut f = std::fs::OpenOptions::new().create(true).truncate(true).write(true).mode(0o600).open(path).map_err(|_| Failure::from(Code::RestoreFailed))?;
     f.write_all(data).and_then(|_| f.sync_all()).map_err(|_| Failure::from(Code::DiskFull))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fork::restore::workspace::{Claim, Workspace};
+
+    #[test]
+    fn remove_consumed_touches_only_named_regular_stage_files() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::open_or_create(&d.path().join("restore/app"), &Claim { restore_id: "r", stack_id: "s", rp_id: "p", project: "app", agent_id: "a" }, 1).unwrap();
+        std::fs::write(staged_file(&ws, 1), b"x").unwrap();
+        std::fs::write(staged_file(&ws, 2), b"x").unwrap();
+        std::fs::write(ws.stage().join("manifest.json"), b"m").unwrap();
+        std::fs::create_dir(staged_file(&ws, 3)).unwrap(); // not a regular file ⇒ refused
+        std::fs::write(staged_file(&ws, 3).join("inner"), b"keep").unwrap();
+        let (removed, failed) = remove_consumed(&ws, &[1, 3, 9]); // 9 never existed: nothing to do, not a failure
+        assert_eq!((removed, failed), (1, vec![3]));
+        assert!(!staged_file(&ws, 1).exists() && staged_file(&ws, 2).exists() && ws.stage().join("manifest.json").exists());
+        assert!(staged_file(&ws, 3).join("inner").exists(), "never recursive");
+    }
 }

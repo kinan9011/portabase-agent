@@ -206,6 +206,8 @@ pub async fn run_cleanup(env: &RestoreEnv, ops: &dyn DockerOps, t: &Task<'_>, pa
     let prefix = format!("{}_", h.project);
     let (mut vols, mut nets, mut kept) = (0usize, 0usize, 0usize);
     let mut conts = 0usize;
+    // #158: an owned volume / network a container still holds (a guard-protected one is never removed) is a reported leftover, not a failure of the rest
+    let (mut left_vols, mut left_nets): (Vec<Value>, Vec<Value>) = (Vec::new(), Vec::new());
     let r: R<bool> = async {
         if b.containers {
             let ce = env.compose.as_ref().ok_or(Failure::from(Code::ModeUnsupported))?;
@@ -226,8 +228,11 @@ pub async fn run_cleanup(env: &RestoreEnv, ops: &dyn DockerOps, t: &Task<'_>, pa
         if b.volumes {
             for (name, l) in ops.list_volumes().await? {
                 if owned_by(&l, &h.restore_id, &env.agent_id) {
-                    ops.remove_volume(&name).await?;
-                    vols += 1;
+                    match ops.remove_volume(&name).await {
+                        Ok(()) => vols += 1,
+                        Err(Code::ContainerConflict) => left_vols.push(leftover(env, ops, &name, false).await?),
+                        Err(c) => return Err(c.into()),
+                    }
                 } else if name.starts_with(&prefix) {
                     kept += 1;
                 }
@@ -236,8 +241,11 @@ pub async fn run_cleanup(env: &RestoreEnv, ops: &dyn DockerOps, t: &Task<'_>, pa
         if b.networks {
             for (name, l) in ops.list_networks().await? {
                 if owned_by(&l, &h.restore_id, &env.agent_id) {
-                    ops.remove_network(&name).await?;
-                    nets += 1;
+                    match ops.remove_network(&name).await {
+                        Ok(()) => nets += 1,
+                        Err(Code::ContainerConflict) => left_nets.push(leftover(env, ops, &name, true).await?),
+                        Err(c) => return Err(c.into()),
+                    }
                 } else if name.starts_with(&prefix) {
                     kept += 1;
                 }
@@ -257,8 +265,26 @@ pub async fn run_cleanup(env: &RestoreEnv, ops: &dyn DockerOps, t: &Task<'_>, pa
         Ok(removed_ws)
     }
     .await;
-    j.end(t.id, t.ty, r.is_ok());
+    let leftovers = !left_vols.is_empty() || !left_nets.is_empty();
+    j.end(t.id, t.ty, r.is_ok() && !leftovers);
     let removed_ws = r?;
     let _: Option<PathBuf> = None;
-    Ok(json!({"removed": {"volumes": vols, "networks": nets, "containers": conts, "workspace": removed_ws}, "kept_foreign": kept}))
+    let removed = json!({"volumes": vols, "networks": nets, "containers": conts, "workspace": removed_ws});
+    if leftovers {
+        let protected = left_vols.iter().chain(&left_nets).any(|l| l["protected"].as_array().is_some_and(|p| !p.is_empty()));
+        let code = if protected { Code::ProtectedContainer } else { Code::ContainerConflict };
+        let detail = if left_vols.is_empty() { "network_in_use" } else { "volume_in_use" };
+        return Err(Failure::with(code, detail).with_extra(json!({"leftovers": {"volumes": left_vols, "networks": left_nets}, "removed": removed, "kept_foreign": kept})));
+    }
+    Ok(json!({"removed": removed, "kept_foreign": kept}))
+}
+
+/// Who still holds an owned volume (`net == false`) / network: the attached containers (full ids) and the subset the D29 guard protects (needs the compose env's own id;
+/// without it nothing is known to be protected). Nothing is removed here.
+async fn leftover(env: &RestoreEnv, ops: &dyn DockerOps, name: &str, net: bool) -> R<Value> {
+    let all = ops.containers().await?;
+    let protected = env.compose.as_ref().map(|ce| crate::fork::compose::guard::protected_ids(&all, &ce.own_id, &ce.protected_extra)).unwrap_or_default();
+    let holders: Vec<&str> = all.iter().filter(|c| if net { &c.networks } else { &c.volumes }.iter().any(|n| n == name)).map(|c| c.id.as_str()).collect();
+    let prot: Vec<&str> = holders.iter().copied().filter(|id| protected.contains(*id)).collect();
+    Ok(json!({"name": name, "holders": holders, "protected": prot}))
 }

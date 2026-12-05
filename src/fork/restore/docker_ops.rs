@@ -21,6 +21,10 @@ pub struct ContainerFacts {
     pub labels: Labels,
     pub mounts_docker_sock: bool,
     pub running: bool,
+    /// Names of the networks the container is attached to (cleanup: who still holds an owned network).
+    pub networks: Vec<String>,
+    /// Names of the named volumes the container mounts (cleanup: who still holds an owned volume).
+    pub volumes: Vec<String>,
 }
 
 /// W17b: what quiesce needs to know about one container (inspect, by FULL id).
@@ -62,6 +66,29 @@ pub fn owner_labels(restore_id: &str, agent_id: &str) -> Labels {
 }
 pub fn owned_by(labels: &Labels, restore_id: &str, agent_id: &str) -> bool {
     labels.get(LABEL_RESTORE).map(String::as_str) == Some(restore_id) && labels.get(LABEL_AGENT).map(String::as_str) == Some(agent_id)
+}
+
+/// HTTP status of a daemon ANSWER; `None` = no answer at all (connect / io / timeout / protocol).
+pub(crate) fn status_of(e: &bollard::errors::Error) -> Option<u16> {
+    match e {
+        bollard::errors::Error::DockerResponseServerError { status_code, .. } => Some(*status_code),
+        _ => None,
+    }
+}
+/// #158: only a daemon that cannot be reached (no answer, or its own 5xx) is `docker_unavailable`; any other answer means the daemon is there and said no.
+pub(crate) fn code_of(status: Option<u16>) -> Code {
+    match status {
+        None | Some(500..=599) => Code::DockerUnavailable,
+        Some(_) => Code::RestoreFailed,
+    }
+}
+/// Result of removing a volume / network / container: 404 = already gone (idempotent cleanup), 409 = still in use by a container.
+pub(crate) fn remove_result(status: Option<u16>) -> Result<(), Code> {
+    match status {
+        Some(404) => Ok(()),
+        Some(409) => Err(Code::ContainerConflict),
+        s => Err(code_of(s)),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,8 +162,8 @@ mod real {
     use futures::StreamExt;
     use std::io::Read;
 
-    fn dk<E>(_: E) -> Code {
-        Code::DockerUnavailable
+    fn dk(e: bollard::errors::Error) -> Code {
+        code_of(status_of(&e))
     }
 
     impl RealDocker {
@@ -223,7 +250,7 @@ mod real {
             self.docker.create_volume(VolumeCreateRequest { name: Some(name.to_string()), labels: Some(labels.clone()), ..Default::default() }).await.map(|_| ()).map_err(dk)
         }
         async fn remove_volume(&self, name: &str) -> Result<(), Code> {
-            self.docker.remove_volume(name, None::<bollard::query_parameters::RemoveVolumeOptions>).await.map_err(dk)
+            self.docker.remove_volume(name, None::<bollard::query_parameters::RemoveVolumeOptions>).await.or_else(|e| remove_result(status_of(&e)))
         }
         async fn list_volumes(&self) -> Result<Vec<(String, Labels)>, Code> {
             let r = self.docker.list_volumes(None::<ListVolumesOptions>).await.map_err(dk)?;
@@ -240,7 +267,7 @@ mod real {
             self.docker.create_network(NetworkCreateRequest { name: name.to_string(), driver: Some("bridge".into()), labels: Some(labels.clone()), ..Default::default() }).await.map(|_| ()).map_err(dk)
         }
         async fn remove_network(&self, name: &str) -> Result<(), Code> {
-            self.docker.remove_network(name).await.map_err(dk)
+            self.docker.remove_network(name).await.or_else(|e| remove_result(status_of(&e)))
         }
         async fn list_networks(&self) -> Result<Vec<(String, Labels)>, Code> {
             let r = self.docker.list_networks(None::<ListNetworksOptions>).await.map_err(dk)?;
@@ -435,7 +462,10 @@ mod real {
             Ok(list
                 .into_iter()
                 .filter_map(|c| {
-                    let sock = c.mounts.unwrap_or_default().iter().any(|m| matches!(m.source.as_deref(), Some("/var/run/docker.sock") | Some("/run/docker.sock")));
+                    let mounts = c.mounts.unwrap_or_default();
+                    let sock = mounts.iter().any(|m| matches!(m.source.as_deref(), Some("/var/run/docker.sock") | Some("/run/docker.sock")));
+                    let volumes = mounts.iter().filter_map(|m| m.name.clone()).collect();
+                    let networks = c.network_settings.and_then(|n| n.networks).map(|n| n.into_keys().collect()).unwrap_or_default();
                     Some(ContainerFacts {
                         id: c.id?,
                         names: c.names.unwrap_or_default().into_iter().map(|n| n.trim_start_matches('/').to_string()).collect(),
@@ -443,13 +473,15 @@ mod real {
                         labels: c.labels.unwrap_or_default(),
                         mounts_docker_sock: sock,
                         running: c.state.map(|s| s.to_string() == "running").unwrap_or(false),
+                        networks,
+                        volumes,
                     })
                 })
                 .collect())
         }
         async fn stop_remove(&self, id: &str) -> Result<(), Code> {
             let _ = self.docker.stop_container(id, Some(bollard::query_parameters::StopContainerOptions { t: Some(10), ..Default::default() })).await;
-            self.docker.remove_container(id, Some(RemoveContainerOptions { force: false, v: true, ..Default::default() })).await.map_err(dk)
+            self.docker.remove_container(id, Some(RemoveContainerOptions { force: false, v: true, ..Default::default() })).await.or_else(|e| remove_result(status_of(&e)))
         }
         async fn image_of_container(&self, own_id: &str) -> Result<String, Code> {
             self.docker.inspect_container(own_id, None::<bollard::query_parameters::InspectContainerOptions>).await.map_err(dk)?.image.ok_or(Code::DockerUnavailable)
@@ -496,5 +528,45 @@ mod real {
             }
             n
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #158: only a daemon that cannot be reached is `docker_unavailable`; an answered request is never reported as an unreachable daemon.
+    #[test]
+    fn error_mapping_table() {
+        let table: [(Option<u16>, Code); 8] = [
+            (None, Code::DockerUnavailable),        // connect / io / timeout: no HTTP answer at all
+            (Some(500), Code::DockerUnavailable),   // daemon internal error
+            (Some(503), Code::DockerUnavailable),   // daemon not ready
+            (Some(404), Code::RestoreFailed),
+            (Some(409), Code::RestoreFailed),
+            (Some(400), Code::RestoreFailed),
+            (Some(403), Code::RestoreFailed),
+            (Some(304), Code::RestoreFailed),
+        ];
+        for (status, want) in table {
+            assert_eq!(code_of(status), want, "{status:?}");
+        }
+    }
+
+    #[test]
+    fn removing_a_resource_maps_gone_in_use_and_unreachable_apart() {
+        assert_eq!(remove_result(Some(404)), Ok(()), "already gone is a success (idempotent cleanup)");
+        assert_eq!(remove_result(Some(409)), Err(Code::ContainerConflict), "in use by a container");
+        assert_eq!(remove_result(None), Err(Code::DockerUnavailable));
+        assert_eq!(remove_result(Some(503)), Err(Code::DockerUnavailable));
+        assert_eq!(remove_result(Some(403)), Err(Code::RestoreFailed));
+    }
+
+    #[test]
+    fn real_bollard_errors_are_classified_by_their_status() {
+        let http = |status_code: u16| bollard::errors::Error::DockerResponseServerError { status_code, message: "x".into() };
+        assert_eq!(status_of(&http(409)), Some(409));
+        assert_eq!(status_of(&http(404)), Some(404));
+        assert_eq!(status_of(&bollard::errors::Error::RequestTimeoutError), None);
     }
 }

@@ -259,7 +259,7 @@ fn compose_file_discovery_follows_the_signed_hint_then_the_defaults() {
 
 // ---- guard (pure) ---------------------------------------------------------------------------------------------------------------------
 fn cf(id: &str, names: &[&str], image: &str, labels: &[(&str, &str)]) -> ContainerFacts {
-    ContainerFacts { id: id.into(), names: names.iter().map(|s| s.to_string()).collect(), image: image.into(), labels: labels.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), mounts_docker_sock: false, running: true }
+    ContainerFacts { id: id.into(), names: names.iter().map(|s| s.to_string()).collect(), image: image.into(), labels: labels.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), mounts_docker_sock: false, running: true, ..Default::default() }
 }
 fn id(c: char) -> String {
     c.to_string().repeat(64)
@@ -578,6 +578,161 @@ async fn cleanup_containers_removes_only_owned_containers_of_this_project() {
     let s = w.ops.0.lock().unwrap();
     assert_eq!(s.removed_containers, vec![id('1')]);
     assert!(s.containers.iter().any(|c| c.id == OWN), "the agent's own container is never removed, even with owner labels");
+}
+
+// ---- #158 / #156 p2: cleanup keeps protected holders and reports the leftovers precisely -------------------------------------------------
+fn owned_project(w: &W) -> Vec<(String, String)> {
+    let mut l: Vec<(String, String)> = owner_labels(RID, w.r.env.agent_id.as_str()).into_iter().collect();
+    l.push(("com.docker.compose.project".into(), "app".into()));
+    l
+}
+fn holder(id: &str, image: &str, sock: bool, labels: Vec<(String, String)>, networks: &[&str], volumes: &[&str]) -> ContainerFacts {
+    ContainerFacts {
+        id: id.into(),
+        names: vec![format!("c-{}", &id[..4])],
+        image: image.into(),
+        labels: labels.into_iter().collect(),
+        mounts_docker_sock: sock,
+        running: true,
+        networks: networks.iter().map(|s| s.to_string()).collect(),
+        volumes: volumes.iter().map(|s| s.to_string()).collect(),
+    }
+}
+async fn cleanup(w: &W, containers: bool) -> R<Value> {
+    let mut env = w.env();
+    env.compose.as_mut().unwrap().own_id = OWN.into();
+    let p = w.payload(json!({"workspace_remove": true, "volumes": true, "networks": true, "containers": containers}));
+    crate::fork::restore::execute(&env, &w.ops, &w.r.pins, &task("restore_cleanup"), &p).await
+}
+
+#[tokio::test]
+async fn cleanup_reports_a_protected_holder_of_an_owned_network_and_never_removes_it() {
+    let w = world(CLEAN_YML);
+    let ol = owner_labels(RID, w.r.env.agent_id.as_str());
+    {
+        let mut s = w.ops.0.lock().unwrap();
+        s.networks.insert("app_default".into(), ol.clone());
+        s.volumes.insert("app_data".into(), ol.clone());
+        s.in_use.insert("app_default".into());
+        // owned + project label, but it mounts the docker socket ⇒ protected: kept by the guard, still attached to the network
+        s.containers = vec![holder(&id('4'), "tool", true, owned_project(&w), &["app_default"], &[])];
+    }
+    let e = cleanup(&w, true).await.unwrap_err();
+    assert_eq!((e.code, e.detail.as_deref()), (Code::ProtectedContainer, Some("network_in_use")), "not docker_unavailable");
+    let x = e.extra.as_ref().unwrap();
+    assert_eq!(x["leftovers"]["networks"], json!([{"name": "app_default", "holders": [id('4')], "protected": [id('4')]}]));
+    assert_eq!(x["leftovers"]["volumes"], json!([]));
+    assert_eq!(x["removed"], json!({"volumes": 1, "networks": 0, "containers": 0, "workspace": true}), "the rest of the cleanup still ran");
+    let s = w.ops.0.lock().unwrap();
+    assert!(s.removed_containers.is_empty() && s.containers.len() == 1, "the protected container is never removed");
+    assert!(s.networks.contains_key("app_default") && !s.volumes.contains_key("app_data"));
+    assert!(!w.ws.exists(), "workspace removal is not blocked by the leftover");
+}
+
+#[tokio::test]
+async fn cleanup_reports_a_protected_holder_of_an_owned_volume_as_volume_in_use() {
+    let w = world(CLEAN_YML);
+    let ol = owner_labels(RID, w.r.env.agent_id.as_str());
+    {
+        let mut s = w.ops.0.lock().unwrap();
+        s.volumes.insert("app_data".into(), ol.clone());
+        s.networks.insert("app_default".into(), ol.clone());
+        s.in_use.insert("app_data".into());
+        // an Arcane-style manager image is protected without a socket mount; it mounts the owned volume
+        s.containers = vec![holder(&id('5'), "ghcr.io/getarcaneapp/manager:v3", false, vec![], &[], &["app_data"])];
+    }
+    let e = cleanup(&w, false).await.unwrap_err();
+    assert_eq!((e.code, e.detail.as_deref()), (Code::ProtectedContainer, Some("volume_in_use")));
+    let x = e.extra.as_ref().unwrap();
+    assert_eq!(x["leftovers"]["volumes"], json!([{"name": "app_data", "holders": [id('5')], "protected": [id('5')]}]));
+    assert_eq!(x["removed"]["networks"], 1, "the other owned resource is still removed");
+    assert!(w.ops.0.lock().unwrap().removed_containers.is_empty());
+}
+
+#[tokio::test]
+async fn cleanup_with_a_foreign_unprotected_holder_is_a_container_conflict_and_removes_nothing_foreign() {
+    let w = world(CLEAN_YML);
+    {
+        let mut s = w.ops.0.lock().unwrap();
+        s.volumes.insert("app_data".into(), owner_labels(RID, w.r.env.agent_id.as_str()));
+        s.in_use.insert("app_data".into());
+        s.containers = vec![holder(&id('6'), "busybox", false, vec![], &[], &["app_data"])];
+    }
+    let e = cleanup(&w, true).await.unwrap_err();
+    assert_eq!((e.code, e.detail.as_deref()), (Code::ContainerConflict, Some("volume_in_use")));
+    assert_eq!(e.extra.as_ref().unwrap()["leftovers"]["volumes"], json!([{"name": "app_data", "holders": [id('6')], "protected": []}]));
+    assert!(w.ops.0.lock().unwrap().removed_containers.is_empty(), "a foreign container is reported, never removed");
+}
+
+// ---- #150: consumed stage files are deleted after a successful restore_db ------------------------------------------------------------------
+struct DbRun {
+    w: W,
+    env: RestoreEnv,
+    payload: Vec<u8>,
+    idx: usize,
+    stage: PathBuf,
+}
+async fn db_run() -> DbRun {
+    let w = world(CLEAN_YML);
+    let env = w.env();
+    let d = w.doc(None);
+    let sha = rendered_sha(&w, &env, &d).await;
+    let idx = w.r.v.stage_world.db_index;
+    let stage = w.ws.join(".portabase/stage");
+    std::fs::rename(pg_tar_gz(&w.ws, "tmp-dump.tgz"), stage.join(format!("a{idx}.tar.gz"))).unwrap();
+    let mut b = w.body(Some("services: {}\n"), json!({}), json!([]));
+    b["compose_sha256"] = json!(sha);
+    b["approval"] = Value::Null;
+    b["dbs"] = json!([{"index": idx, "service": "db"}]);
+    let payload = w.payload(b);
+    w.can_render(&d, 2);
+    DbRun { w, env, payload, idx, stage }
+}
+
+#[tokio::test]
+async fn restore_db_success_deletes_only_the_consumed_stage_files() {
+    let r = db_run().await;
+    // things that must survive: another staged artifact, the signed manifest, a restored bind mount, a file outside the workspace stage
+    std::fs::write(r.stage.join("a77.tar.gz"), b"other run artifact").unwrap();
+    std::fs::create_dir_all(r.w.ws.join("files/vol")).unwrap();
+    std::fs::write(r.w.ws.join("files/vol/restored.txt"), b"bind mount content").unwrap();
+    std::fs::write(r.w.ws.join("compose/a0.tar.gz"), b"not in stage").unwrap();
+    let res = execute(&r.env, &r.w.ops, &r.w.r.pins, &NullSink, &task("restore_db"), &r.payload).await.unwrap();
+    assert_eq!(res["dbs"][0]["status"], "restored");
+    assert_eq!(res["stage_cleanup"], json!({"removed": 1, "failed": []}));
+    assert!(!r.stage.join(format!("a{}.tar.gz", r.idx)).exists(), "the plaintext PG archive is gone");
+    for keep in [r.stage.join("a77.tar.gz"), r.stage.join("manifest.json"), r.stage.join("manifest.sig"), r.w.ws.join("files/vol/restored.txt"), r.w.ws.join("compose/a0.tar.gz")] {
+        assert!(keep.exists(), "{} must survive", keep.display());
+    }
+    // a re-run is journal-reused and still succeeds without the staged file
+    r.w.can_render(&r.w.doc(None), 2);
+    let again = execute(&r.env, &r.w.ops, &r.w.r.pins, &NullSink, &task("restore_db"), &r.payload).await.unwrap();
+    assert_eq!(again["dbs"][0]["status"], "reused");
+    assert_eq!(again["stage_cleanup"], json!({"removed": 0, "failed": []}));
+}
+
+#[tokio::test]
+async fn restore_db_success_survives_a_stage_file_that_cannot_be_deleted() {
+    let r = db_run().await;
+    // the staged "file" is a symlink: it is read through by the restore but never followed or unlinked by the cleanup
+    let target = r.w.ws.join("precious-target.tgz");
+    let staged = r.stage.join(format!("a{}.tar.gz", r.idx));
+    std::fs::rename(&staged, &target).unwrap();
+    std::os::unix::fs::symlink(&target, &staged).unwrap();
+    let res = execute(&r.env, &r.w.ops, &r.w.r.pins, &NullSink, &task("restore_db"), &r.payload).await.unwrap();
+    assert_eq!(res["dbs"][0]["status"], "restored", "a failed deletion never turns a successful restore into a failure");
+    assert_eq!(res["stage_cleanup"], json!({"removed": 0, "failed": [r.idx]}));
+    assert!(target.exists() && staged.symlink_metadata().is_ok(), "nothing outside the stage dir is touched");
+}
+
+#[tokio::test]
+async fn restore_db_failure_keeps_the_staged_files_for_a_retry() {
+    let r = db_run().await;
+    let mut env_fail = r.env.clone();
+    env_fail.compose.as_mut().unwrap().bin = PathBuf::from("/bin/false");
+    let e = execute(&env_fail, &r.w.ops, &r.w.r.pins, &NullSink, &task("restore_db"), &r.payload).await.unwrap_err();
+    assert_eq!(e.code, Code::DbRestoreFailed);
+    assert!(r.stage.join(format!("a{}.tar.gz", r.idx)).is_file(), "a retry needs the staged archive");
 }
 
 #[tokio::test]

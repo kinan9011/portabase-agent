@@ -9,7 +9,7 @@ use crate::fork::crypto::Pin;
 use crate::fork::restore::apply::single_file;
 use crate::fork::restore::docker_ops::DockerOps;
 use crate::fork::restore::manifest::{DumpFormat, Role, role};
-use crate::fork::restore::stage::{role_name, staged_file, write_0600};
+use crate::fork::restore::stage::{remove_consumed, role_name, staged_file, write_0600};
 use crate::fork::restore::{Code, Failure, Header, R, RestoreEnv, Task, paths, split};
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -92,5 +92,13 @@ pub async fn run_db(env: &RestoreEnv, ops: &dyn DockerOps, pins: &[Pin], t: &Tas
     }
     .await;
     j.end(t.id, t.ty, r.is_ok());
-    r
+    // #150: the restore succeeded, so the decrypted plaintext dumps this task consumed are not needed any more (a failed task keeps them for the retry)
+    r.map(|mut out| {
+        let (removed, failed) = remove_consumed(&job.ws, &b.dbs.iter().map(|d| d.index).collect::<Vec<_>>());
+        if !failed.is_empty() {
+            tracing::warn!(?failed, "restore_db: staged plaintext dump could not be removed");
+        }
+        out["stage_cleanup"] = json!({"removed": removed, "failed": failed});
+        out
+    })
 }

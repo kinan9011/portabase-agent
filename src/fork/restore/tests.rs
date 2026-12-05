@@ -166,6 +166,8 @@ pub(crate) struct FakeState {
     /// W23: `stop_container` answers Ok but the container keeps running (a `stop_incomplete` leftover); `stopped_containers` logs the ids it was asked to stop.
     pub(crate) keep_running: bool,
     pub(crate) stopped_containers: Vec<String>,
+    /// #158: volume / network names whose removal answers `ContainerConflict` (a container still holds them); the resource stays.
+    pub(crate) in_use: std::collections::BTreeSet<String>,
 }
 pub(crate) struct Fake(pub(crate) Mutex<FakeState>);
 impl Fake {
@@ -189,7 +191,11 @@ impl DockerOps for Fake {
         Ok(())
     }
     async fn remove_volume(&self, n: &str) -> Result<(), Code> {
-        self.0.lock().unwrap().volumes.remove(n);
+        let mut s = self.0.lock().unwrap();
+        if s.in_use.contains(n) {
+            return Err(Code::ContainerConflict);
+        }
+        s.volumes.remove(n);
         Ok(())
     }
     async fn list_volumes(&self) -> Result<Vec<(String, Labels)>, Code> {
@@ -203,7 +209,11 @@ impl DockerOps for Fake {
         Ok(())
     }
     async fn remove_network(&self, n: &str) -> Result<(), Code> {
-        self.0.lock().unwrap().networks.remove(n);
+        let mut s = self.0.lock().unwrap();
+        if s.in_use.contains(n) {
+            return Err(Code::ContainerConflict);
+        }
+        s.networks.remove(n);
         Ok(())
     }
     async fn list_networks(&self) -> Result<Vec<(String, Labels)>, Code> {

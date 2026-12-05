@@ -142,6 +142,8 @@ pub trait DockerOps: Send + Sync {
     async fn stop_container(&self, id: &str, timeout_s: u32) -> Result<(), Code>;
     /// W17b: start by FULL id; 304 (already running) = Ok; 404 = `Err(Code::ContainerChanged)`.
     async fn start_container(&self, id: &str) -> Result<(), Code>;
+    /// #141: `(Os, Architecture)` of an image in the LOCAL store (`docker image inspect`; never pulls, never asks a registry). `None` = not in the local store.
+    async fn image_platform(&self, reference: &str) -> Result<Option<(String, String)>, Code>;
 }
 
 pub struct RealDocker {
@@ -516,6 +518,13 @@ mod real {
             match self.docker.start_container(id, None::<StartContainerOptions>).await {
                 Ok(_) | Err(bollard::errors::Error::DockerResponseServerError { status_code: 304, .. }) => Ok(()),
                 Err(bollard::errors::Error::DockerResponseServerError { status_code: 404, .. }) => Err(Code::ContainerChanged),
+                Err(_) => Err(Code::DockerUnavailable),
+            }
+        }
+        async fn image_platform(&self, reference: &str) -> Result<Option<(String, String)>, Code> {
+            match self.docker.inspect_image(reference).await {
+                Ok(i) => Ok(Some((i.os.unwrap_or_default(), i.architecture.unwrap_or_default()))),
+                Err(bollard::errors::Error::DockerResponseServerError { status_code: 404, .. }) => Ok(None),
                 Err(_) => Err(Code::DockerUnavailable),
             }
         }

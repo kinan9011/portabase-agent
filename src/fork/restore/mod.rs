@@ -5,6 +5,7 @@
 pub mod apply;
 pub mod artifact;
 pub mod docker_ops;
+pub mod host_facts;
 pub mod integrity;
 pub mod journal;
 pub mod manifest;
@@ -250,7 +251,7 @@ pub const DEADLINE_SETTLE: Duration = Duration::from_secs(5 * 60);
 
 pub fn deadline_of(task_type: &str) -> Duration {
     match task_type {
-        "restore_probe" => DEADLINE_PROBE,
+        "restore_probe" | "restore_host_facts" => DEADLINE_PROBE,
         "restore_stage" => DEADLINE_STAGE,
         "restore_apply" => DEADLINE_APPLY,
         "restore_verify" => DEADLINE_VERIFY,
@@ -504,6 +505,7 @@ pub async fn execute(env: &RestoreEnv, ops: &dyn DockerOps, pins: &[Pin], t: &Ta
         "restore_cleanup" => apply::run_cleanup(env, ops, t, payload).await,
         "restore_verify" => integrity::run(env, ops, pins, t, payload).await,
         "restore_settle_probe" => settle::run(env, ops, t, payload).await,
+        "restore_host_facts" => host_facts::run(env, ops, t, payload).await,
         _ => Err(Failure::from(Code::PayloadInvalid)),
     }
 }

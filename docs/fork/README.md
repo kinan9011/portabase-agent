@@ -102,6 +102,42 @@ An unhealthy, restarting or exited service is a **succeeded** probe with an hone
 
 **Honesty rule**: a probe shows that the containers were up (and healthy, where they define a healthcheck) at one moment. It never proves that the restored data is correct, and the dashboard must not present it as "restore-tested".
 
+## Host facts (#141) — `restore_host_facts`
+
+Read-only task: report the facts the dashboard's restore planner keeps `null` today (`PlanInputV1.target.facts.arch`, `free_disk_bytes`, `image_platforms`; D-W16-8). It is a separate task type, not an extension of `restore_probe`: `restore_probe` writes a probe file into every root and starts a helper container, and its `arch` uses Rust names (`x86_64`). An agent without the new type answers `unsupported_type`, and the dashboard never sends it without the capability.
+
+**Capability** `restore.host-facts.v1`: reported exactly when `restore.target.v1` is, directly after it; never by a runner. It needs neither Compose nor the test-restore tools. It IS part of the task's signed requires: `restore_host_facts` → `["restore.target.v1", "restore.host-facts.v1"]`. The type is targeted: its envelope must name this agent, like every restore-class type. Deadline: 2 minutes (the `restore_probe` deadline).
+
+**Payload** (strict; any violation ⇒ `payload_invalid` before any Docker call). There is no restore header, because the facts are needed before a plan or `restore_id` exists:
+```json
+{"v": 1, "images": ["postgres:16", "ghcr.io/org/app:1.2.3@sha256:<64 hex>"]}
+```
+- `v`: must be `1`. `images`: required array (may be empty) of at most 64 distinct image references. Unknown keys are rejected.
+- Reference grammar: 1–512 bytes; the first byte is `[A-Za-z0-9]`; every byte is in `[A-Za-z0-9._/:@-]`; no `..`; no `//`. This excludes whitespace, quotes, `? # %`, shell metacharacters and every non-ASCII byte.
+- The dashboard's inventory allows any reference up to 512 characters. The dashboard must filter references with this grammar and leave the others out (their platforms stay unknown). One bad reference fails the whole task.
+- A reference is used only as the `docker image inspect` name (a Docker API path segment). It is never passed to a shell. Nothing is pulled and no registry is contacted.
+- The payload never carries a path: the measured paths are the agent's own `FORK_ALLOWED_PATH_ROOTS`.
+
+**Result** (succeeded; closed shape, every key always present):
+```json
+{"arch": "amd64", "free_disk_bytes": 53687091200, "free_disk_reason": null,
+ "images": [{"ref": "postgres:16", "state": "present", "platforms": ["amd64"]},
+            {"ref": "ghcr.io/org/app:1.2.3@sha256:…", "state": "absent", "platforms": null}]}
+```
+- `arch`: the agent build's architecture as a Docker name, `amd64 | arm64`, else `null`. There is no catch-all value, because the planner compares `arch` with `image_platforms` by string equality.
+- `free_disk_bytes`: integer, bytes available to unprivileged users (`statvfs` `f_bavail × f_frsize`). It is the minimum over all allowed roots. It is `null` with `free_disk_reason: "statvfs_failed"` when any root cannot be measured; `free_disk_reason` is `null` otherwise.
+- **Scope: the allowed roots only.** Every artifact is downloaded and staged into a workspace under one of them, so this is the space for downloaded artifacts. The Docker data root is NOT measured: the agent cannot see it without a mount or a helper container. A volume restore also consumes Docker-root space, so the dashboard must word this fact as "space for downloaded artifacts", never as covering Docker volumes.
+- `images`: one entry per payload reference, in payload order. `ref` echoes the validated reference.
+- `state` is one of:
+  - `present`: the image is in the LOCAL store with OS `linux` and an architecture in `amd64 | arm64 | arm | 386 | ppc64le | s390x | riscv64`. `platforms` is then that one architecture. The variant (`arm/v7`, `arm64/v8`) is ignored.
+  - `absent`: not in the local store (`compose_up` would pull it). `platforms` is `null`, so the dashboard should leave the reference out of `image_platforms`.
+  - `platform_unknown`: another OS, or an unknown or empty architecture. `platforms` is `null`.
+  - `docker_unavailable`: the daemon did not answer `ping` (then no inspect runs at all), or one inspect failed with an error other than 404. `platforms` is `null`.
+- Docker being down is a succeeded task with `docker_unavailable` entries; `arch` and `free_disk_bytes` are still answered. Failure codes are only `payload_invalid` and `deadline_exceeded`.
+- No env, label, id, digest, path (not even the root paths), mount or command is ever returned. Result size: at most about 37 KiB (64 × 512-byte references), below the dashboard's 64 KiB result cap.
+
+**Honesty rule**: the facts are a snapshot at probe time. Free space and the local image store can change before the restore runs, so the agent's own checks at stage time (`disk_full`) remain authoritative. `arch` is the agent binary's build target: an agent running under emulation reports its own architecture, not the daemon's. The local store reports one platform per image; a multi-platform store shows only its default variant.
+
 ## Stop-during-backup (quiesce) — W17b, ADR-007 A15
 
 The agent can stop selected containers of ONE compose project while the dashboard copies files / volumes, then start them again. **Off by default, three switches:**

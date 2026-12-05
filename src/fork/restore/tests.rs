@@ -93,8 +93,8 @@ fn codes_types_and_targeted_list_equal_the_dashboards() {
     let mut got: Vec<_> = v.types.keys().cloned().collect();
     got.sort();
     // #149: types the agent knows before the dashboard's shared vectors list them. Each must still be ABSENT from the vectors, so the exemption fails loudly the moment the
-    // dashboard catches up. Empty since the vectors gained `restore_settle_probe` (D8); equality is enforced for every type.
-    const PENDING_DASHBOARD: [&str; 0] = [];
+    // dashboard catches up. Emptied once when the vectors gained `restore_settle_probe` (D8). #141: `restore_host_facts` waits for the dashboard half (D10).
+    const PENDING_DASHBOARD: [&str; 1] = ["restore_host_facts"];
     for p in PENDING_DASHBOARD {
         assert!(!v.types.contains_key(p) && !v.targeted.iter().any(|t| t == p), "{p} is in the dashboard vectors now: drop it from PENDING_DASHBOARD");
     }
@@ -281,6 +281,10 @@ pub(crate) struct FakeState {
     pub(crate) ping_down: bool,
     pub(crate) containers_err: Option<Code>,
     pub(crate) vanished: std::collections::BTreeSet<String>,
+    /// #141: canned `image_platform` answers by reference (absent ⇒ `Ok(None)`, not in the local store), the references it was asked for, and `ping` calls.
+    pub(crate) images: BTreeMap<String, Result<Option<(String, String)>, Code>>,
+    pub(crate) image_inspects: Vec<String>,
+    pub(crate) pings: usize,
 }
 pub(crate) struct Fake(pub(crate) Mutex<FakeState>);
 impl Fake {
@@ -291,7 +295,9 @@ impl Fake {
 #[async_trait]
 impl DockerOps for Fake {
     async fn ping(&self) -> bool {
-        !self.0.lock().unwrap().ping_down
+        let mut s = self.0.lock().unwrap();
+        s.pings += 1;
+        !s.ping_down
     }
     async fn read_from_bind(&self, dir: &Path, file: &str) -> Result<Option<Vec<u8>>, Code> {
         Ok(if self.0.lock().unwrap().shared { std::fs::read(dir.join(file)).ok() } else { None })
@@ -424,6 +430,11 @@ impl DockerOps for Fake {
     }
     async fn start_container(&self, _id: &str) -> Result<(), Code> {
         Err(Code::DockerUnavailable)
+    }
+    async fn image_platform(&self, reference: &str) -> Result<Option<(String, String)>, Code> {
+        let mut s = self.0.lock().unwrap();
+        s.image_inspects.push(reference.to_string());
+        s.images.get(reference).cloned().unwrap_or(Ok(None))
     }
 }
 
@@ -1912,5 +1923,265 @@ mod settle_tests {
         // the capability grammar the dashboard enforces
         let re = |s: &str| s.split('.').count() >= 3 && s.rsplit('.').next().is_some_and(|v| v.starts_with('v')) && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.');
         assert!(re(capabilities::SETTLE_PROBE));
+    }
+}
+
+// ---- #141: restore_host_facts --------------------------------------------------------------------------------------------------------
+mod host_facts_tests {
+    use super::super::host_facts;
+    use super::*;
+    use crate::fork::capabilities;
+
+    const TY: &str = "restore_host_facts";
+    fn p(v: Value) -> Vec<u8> {
+        serde_json::to_vec(&v).unwrap()
+    }
+    async fn go(r: &Rig, f: &Fake, images: Value) -> R<Value> {
+        host_facts::run(&r.env, f, &task(TY), &p(json!({"v": 1, "images": images}))).await
+    }
+    fn set(f: &Fake, reference: &str, a: Result<Option<(&str, &str)>, Code>) {
+        f.0.lock().unwrap().images.insert(reference.into(), a.map(|o| o.map(|(os, arch)| (os.into(), arch.into()))));
+    }
+    /// Docker calls the fake saw: (pings, inspected references).
+    fn calls(f: &Fake) -> (usize, Vec<String>) {
+        let s = f.0.lock().unwrap();
+        (s.pings, s.image_inspects.clone())
+    }
+    /// Everything the fake can record that would show a mutation (same set as the settle probe's).
+    fn mutations(f: &Fake) -> String {
+        let s = f.0.lock().unwrap();
+        format!("{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{}|{}", s.removed_containers, s.stopped_containers, s.events, s.checks, s.containers, s.renders.len(), s.volumes.len(), s.networks.len(), s.wiped.len(), s.extracted.len(), s.puts.len())
+    }
+    fn digest_ref() -> String {
+        format!("ghcr.io/org/app:1.2.3@sha256:{}", "a".repeat(64))
+    }
+
+    #[tokio::test]
+    async fn payload_matrix_is_refused_before_any_docker_call() {
+        let r = rig(HostRole::Test, &[]);
+        let f = Fake::new();
+        let many: Vec<String> = (0..=host_facts::MAX_IMAGES).map(|n| format!("img{n}:1")).collect();
+        let mut bad: Vec<(String, Vec<u8>)> = vec![
+            ("not json".into(), b"nope".to_vec()),
+            ("array".into(), p(json!([]))),
+            ("v 0".into(), p(json!({"v": 0, "images": []}))),
+            ("v 2".into(), p(json!({"v": 2, "images": []}))),
+            ("v string".into(), p(json!({"v": "1", "images": []}))),
+            ("no v".into(), p(json!({"images": []}))),
+            ("no images".into(), p(json!({"v": 1}))),
+            ("images null".into(), p(json!({"v": 1, "images": null}))),
+            ("images string".into(), p(json!({"v": 1, "images": "postgres:16"}))),
+            ("item number".into(), p(json!({"v": 1, "images": [1]}))),
+            ("item null".into(), p(json!({"v": 1, "images": [null]}))),
+            ("unknown key".into(), p(json!({"v": 1, "images": [], "pull": true}))),
+            ("header-ish key".into(), p(json!({"v": 1, "images": [], "restore_id": RID}))),
+            ("too many".into(), p(json!({"v": 1, "images": many}))),
+            ("duplicate".into(), p(json!({"v": 1, "images": ["postgres:16", "postgres:16"]}))),
+            ("duplicate key".into(), br#"{"v":1,"images":[],"images":["a"]}"#.to_vec()),
+        ];
+        let bad_refs: Vec<String> = [
+            String::new(), "a".repeat(host_facts::MAX_REF + 1), "-rm".into(), ".hidden".into(), "/abs".into(), ":tag".into(), "@sha".into(), "_x".into(),
+            "a/../b".into(), "a..b".into(), "a//b".into(), "ünicode".into(), "a\u{0}b".into(), format!("{}é", "a".repeat(10)),
+        ].into_iter().chain([" ", "\t", "\n", "\r", ";", "|", "&", "$", "`", "'", "\"", "\\", "(", ")", "<", ">", "*", "?", "!", "#", "%", "{", "}", "[", "]", "=", "+", ",", "~", "^"].iter().map(|m| format!("postgres{m}16"))).collect();
+        for b in &bad_refs {
+            bad.push((format!("ref {b:?}"), p(json!({"v": 1, "images": ["postgres:16", b]}))));
+        }
+        for (name, payload) in &bad {
+            let e = host_facts::run(&r.env, &f, &task(TY), payload).await.unwrap_err();
+            assert_eq!(e.code, Code::PayloadInvalid, "{name}");
+            assert_eq!(calls(&f), (0, vec![]), "{name}: no Docker call before validation");
+        }
+    }
+
+    #[test]
+    fn the_image_ref_grammar_accepts_real_references_and_its_bounds() {
+        for ok in ["postgres", "postgres:16", "library/postgres:16-alpine", "localhost:5000/team/app:v1", "registry.example.com:443/a/b_c/d-e:1.0", "my__repo/x", "sha256:0123abcd", "Postgres:Latest", "9app"] {
+            assert!(host_facts::is_image_ref(ok), "{ok}");
+        }
+        assert!(host_facts::is_image_ref(&digest_ref()));
+        assert!(host_facts::is_image_ref(&"a".repeat(host_facts::MAX_REF)));
+        assert!(!host_facts::is_image_ref(&"a".repeat(host_facts::MAX_REF + 1)));
+        assert!(host_facts::is_image_ref("a"), "one byte is enough");
+        assert!(host_facts::is_image_ref("a.b/c"), "single dots and slashes are fine");
+        assert_eq!((host_facts::MAX_IMAGES, host_facts::MAX_REF), (64, 512));
+    }
+
+    #[tokio::test]
+    async fn boundaries_64_refs_and_512_bytes_are_accepted_in_payload_order() {
+        let r = rig(HostRole::Test, &[]);
+        let f = Fake::new();
+        let mut refs: Vec<String> = (0..host_facts::MAX_IMAGES - 1).map(|n| format!("img{n:02}:1")).collect();
+        refs.insert(0, "z".repeat(host_facts::MAX_REF));
+        let v = go(&r, &f, json!(refs)).await.unwrap();
+        let got: Vec<&str> = v["images"].as_array().unwrap().iter().map(|i| i["ref"].as_str().unwrap()).collect();
+        assert_eq!(got, refs, "every ref, payload order, echoed exactly");
+        assert_eq!(calls(&f).1, refs, "one inspect per ref");
+        let all_max: Vec<String> = (0..host_facts::MAX_IMAGES).map(|n| format!("{n:02}{}", "a".repeat(host_facts::MAX_REF - 2))).collect();
+        let v = go(&r, &Fake::new(), json!(all_max)).await.unwrap();
+        assert!(serde_json::to_vec(&v).unwrap().len() < 64 * 1024, "fits the dashboard's MAX_RESULT_BYTES");
+    }
+
+    #[tokio::test]
+    async fn result_is_a_closed_shape_with_short_enums_and_integers() {
+        let r = rig(HostRole::Test, &[]);
+        let f = Fake::new();
+        set(&f, "postgres:16", Ok(Some(("linux", "amd64"))));
+        set(&f, "app:arm", Ok(Some(("linux", "arm64"))));
+        set(&f, "win:1", Ok(Some(("windows", "amd64"))));
+        set(&f, "mips:1", Ok(Some(("linux", "mips64"))));
+        set(&f, "blank:1", Ok(Some(("", ""))));
+        set(&f, "broken:1", Err(Code::DockerUnavailable));
+        let v = go(&r, &f, json!(["postgres:16", "app:arm", "gone:1", "win:1", "mips:1", "blank:1", "broken:1"])).await.unwrap();
+        let mut top: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        top.sort();
+        assert_eq!(top, ["arch", "free_disk_bytes", "free_disk_reason", "images"]);
+        assert!(matches!(v["arch"].as_str(), Some("amd64" | "arm64")) || v["arch"].is_null());
+        assert_eq!(v["arch"], json!(host_facts::arch_of(std::env::consts::ARCH)));
+        // the value is the root's statvfs answer in plain bytes (allow drift from other writers between the two reads)
+        let (got, now) = (v["free_disk_bytes"].as_u64().unwrap(), super::super::probe::free_bytes(&r.root).unwrap());
+        assert!(got > 0 && got.abs_diff(now) <= (64 << 20).max(now / 100), "{got} vs statvfs {now}");
+        assert!(v["free_disk_reason"].is_null());
+        let rows: Vec<(String, String, Value)> = v["images"].as_array().unwrap().iter().map(|i| {
+            let mut k: Vec<&str> = i.as_object().unwrap().keys().map(String::as_str).collect();
+            k.sort();
+            assert_eq!(k, ["platforms", "ref", "state"]);
+            (i["ref"].as_str().unwrap().to_string(), i["state"].as_str().unwrap().to_string(), i["platforms"].clone())
+        }).collect();
+        let want = [
+            ("postgres:16", "present", json!(["amd64"])),
+            ("app:arm", "present", json!(["arm64"])),
+            ("gone:1", "absent", Value::Null),
+            ("win:1", "platform_unknown", Value::Null),
+            ("mips:1", "platform_unknown", Value::Null),
+            ("blank:1", "platform_unknown", Value::Null),
+            ("broken:1", "docker_unavailable", Value::Null),
+        ];
+        assert_eq!(rows, want.iter().map(|(a, b, c)| (a.to_string(), b.to_string(), c.clone())).collect::<Vec<_>>());
+        let text = serde_json::to_string(&v).unwrap();
+        for forbidden in [r.root.to_string_lossy().as_ref(), "linux", "windows", "mips64", "sha256", "label", "env", "mount", "path", "id\""] {
+            assert!(!text.contains(forbidden), "result must not carry {forbidden:?}: {text}");
+        }
+    }
+
+    #[test]
+    fn arch_and_platform_normalisation_is_closed() {
+        assert_eq!(host_facts::arch_of("x86_64"), Some("amd64"));
+        assert_eq!(host_facts::arch_of("aarch64"), Some("arm64"));
+        for other in ["x86", "arm", "riscv64", "powerpc64", "s390x", "amd64", "arm64", "", "other"] {
+            assert_eq!(host_facts::arch_of(other), None, "{other}: no `other` value that would compare equal on both sides");
+        }
+        for a in ["amd64", "arm64", "arm", "386", "ppc64le", "s390x", "riscv64"] {
+            assert_eq!(host_facts::platform_of("linux", a), Some(a));
+            assert_eq!(host_facts::platform_of("windows", a), None, "{a}: only linux images");
+            assert_eq!(host_facts::platform_of("Linux", a), None);
+        }
+        for a in ["x86_64", "aarch64", "mips64", "AMD64", "", "amd64 ", "arm64/v8", "linux/amd64"] {
+            assert_eq!(host_facts::platform_of("linux", a), None, "{a:?}");
+        }
+    }
+
+    #[test]
+    fn min_free_is_the_minimum_and_unknown_if_any_root_is() {
+        assert_eq!(host_facts::min_free([Some(5), Some(3), Some(9)]), Some(3));
+        assert_eq!(host_facts::min_free([Some(3), Some(5)]), Some(3));
+        assert_eq!(host_facts::min_free([Some(7)]), Some(7));
+        assert_eq!(host_facts::min_free([Some(0), Some(7)]), Some(0));
+        assert_eq!(host_facts::min_free([Some(5), None, Some(1)]), None);
+        assert_eq!(host_facts::min_free([None]), None);
+        assert_eq!(host_facts::min_free(std::iter::empty()), None);
+    }
+
+    #[tokio::test]
+    async fn docker_down_degrades_to_null_platforms_not_a_failure() {
+        let r = rig(HostRole::Test, &[]);
+        let f = Fake::new();
+        f.0.lock().unwrap().ping_down = true;
+        set(&f, "postgres:16", Ok(Some(("linux", "amd64"))));
+        let v = go(&r, &f, json!(["postgres:16", "app:1"])).await.unwrap();
+        assert_eq!(v["images"], json!([{"ref": "postgres:16", "state": "docker_unavailable", "platforms": null}, {"ref": "app:1", "state": "docker_unavailable", "platforms": null}]));
+        assert_eq!(calls(&f), (1, vec![]), "ping down: no inspect at all");
+        assert_eq!(v["arch"], json!(host_facts::arch_of(std::env::consts::ARCH)), "arch still answered");
+        assert!(v["free_disk_bytes"].as_u64().is_some(), "disk still answered");
+        // no image asked: the facts need no Docker
+        let v = go(&r, &f, json!([])).await.unwrap();
+        assert_eq!(v["images"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn statvfs_failure_is_null_with_a_reason() {
+        let mut r = rig(HostRole::Test, &[]);
+        let f = Fake::new();
+        let ok = go(&r, &f, json!([])).await.unwrap();
+        assert!(ok["free_disk_bytes"].is_u64() && ok["free_disk_reason"].is_null());
+        // a second root that cannot be measured makes the minimum unknown
+        r.env.roots.push(r.root.join("no-such-dir"));
+        let v = go(&r, &f, json!([])).await.unwrap();
+        assert_eq!((v["free_disk_bytes"].clone(), v["free_disk_reason"].clone()), (Value::Null, json!("statvfs_failed")));
+        assert!(!r.root.join("no-such-dir").exists(), "nothing was created");
+    }
+
+    #[tokio::test]
+    async fn the_task_never_mutates_and_only_pings_and_inspects() {
+        let r = rig(HostRole::Test, &[]);
+        let f = Fake::new();
+        set(&f, "postgres:16", Ok(Some(("linux", "amd64"))));
+        let before = mutations(&f);
+        let files_before: Vec<_> = std::fs::read_dir(&r.root).unwrap().map(|e| e.unwrap().path()).collect();
+        go(&r, &f, json!(["postgres:16", "gone:1"])).await.unwrap();
+        assert_eq!(mutations(&f), before);
+        assert_eq!(calls(&f), (1, vec!["postgres:16".to_string(), "gone:1".to_string()]));
+        assert_eq!(std::fs::read_dir(&r.root).unwrap().map(|e| e.unwrap().path()).collect::<Vec<_>>(), files_before, "no probe file in a root");
+        // source pin: the task's whole Docker surface is these two calls
+        let src = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fork/restore/host_facts.rs")).unwrap();
+        let mut calls: Vec<String> = src.match_indices("ops.").map(|(i, _)| src[i + 4..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect()).collect();
+        calls.sort();
+        calls.dedup();
+        assert_eq!(calls, ["image_platform", "ping"]);
+        for forbidden in ["Command", "std::fs", "tokio::fs", "root_shared", "read_from_bind", "stop_", "start_", "remove_", "create_", "helper_", "render(", "pull", "registry", "distribution"] {
+            assert!(!src.lines().filter(|l| !l.trim_start().starts_with("//")).any(|l| l.contains(forbidden)), "host_facts.rs must not touch `{forbidden}`");
+        }
+        // the real implementation reads the LOCAL store only
+        let real = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fork/restore/docker_ops.rs")).unwrap();
+        let body = &real[real.find("async fn image_platform(&self, reference: &str) -> Result<Option<(String, String)>, Code> {\n").unwrap()..];
+        let body = &body[..body.find("\n        }\n").unwrap()];
+        assert!(body.contains("inspect_image(reference)") && !body.contains("create_image") && !body.contains("registry") && !body.contains("distribution"), "{body}");
+        // textual pin (no daemon in unit tests): only 404 means "not in the local store"; every other error is `docker_unavailable`
+        assert!(body.contains("status_code: 404, .. }) => Ok(None)") && body.contains("Err(_) => Err(Code::DockerUnavailable)"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn restore_execute_routes_the_new_type_with_the_probe_deadline() {
+        let r = rig(HostRole::Test, &[]);
+        let f = Fake::new();
+        let pl = p(json!({"v": 1, "images": []}));
+        let v = execute(&r.env, &f, &r.pins, &task(TY), &pl).await.unwrap();
+        assert_eq!(v["images"], json!([]));
+        assert_eq!(execute(&r.env, &f, &r.pins, &task("restore_host_facts2"), &pl).await.unwrap_err().code, Code::PayloadInvalid);
+        assert_eq!(deadline_of(TY), DEADLINE_PROBE);
+    }
+
+    #[test]
+    fn capability_task_requires_and_targeting() {
+        assert_eq!(capabilities::HOST_FACTS, "restore.host-facts.v1");
+        for bits in 0..16u8 {
+            let (restore, compose, quiesce, test) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0);
+            let caps = capabilities::reported(restore, compose, quiesce, test);
+            let t = caps.iter().position(|c| c == "restore.target.v1");
+            let h = caps.iter().position(|c| c == "restore.host-facts.v1");
+            assert_eq!(h.is_some(), restore, "{bits}: host-facts exactly when restore is enabled");
+            if let (Some(t), Some(h)) = (t, h) {
+                assert_eq!(h, t + 1, "{bits}: directly after restore.target.v1");
+            }
+            assert_eq!(caps.iter().filter(|c| *c == "restore.host-facts.v1").count(), usize::from(restore), "{bits}: at most once");
+        }
+        for mirror in [false, true] {
+            assert!(!capabilities::runner_reported(mirror).iter().any(|c| c == "restore.host-facts.v1"), "never by a runner");
+        }
+        assert_eq!(capabilities::task_requires(TY), Some(&[capabilities::RESTORE_TARGET, capabilities::HOST_FACTS][..]));
+        assert!(capabilities::is_targeted(TY), "must name this agent");
+        assert!(!capabilities::is_runner_only(TY) && !capabilities::is_common(TY) && !capabilities::is_mirror(TY), "a runner refuses it (role_forbidden)");
+        let re = |s: &str| s.split('.').count() >= 3 && s.rsplit('.').next().is_some_and(|v| v.starts_with('v')) && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.');
+        assert!(re(capabilities::HOST_FACTS));
+        assert!(capabilities::reported(true, true, true, true).len() <= 32, "dashboard MAX_CAPABILITIES");
     }
 }

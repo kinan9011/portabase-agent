@@ -422,6 +422,9 @@ pub struct CheckRef {
 pub struct VerifyBody {
     pub manifest_sha256: String,
     pub checks: Vec<CheckRef>,
+    /// #164: manifest indices of staged VOLUME archives to scan for SQLite files (opt-in; absent = today's behaviour, no `volume_scan` in the result).
+    #[serde(default)]
+    pub volumes: Vec<usize>,
 }
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

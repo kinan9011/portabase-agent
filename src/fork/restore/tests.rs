@@ -1146,4 +1146,256 @@ mod verify_tests {
         assert!(check.contains(":/v:rw"), "exactly one bind");
         assert!(!check.contains("network_mode"), "the check never overrides the network settings");
     }
+
+    // ---- #164: SQLite files inside volume archives ----------------------------------------------------------------------------------------
+    use tar::EntryType as T;
+    const PRAGMA: &str = "PRAGMA temp_store=MEMORY; PRAGMA integrity_check;";
+
+    fn sqlite_bytes() -> Vec<u8> {
+        let mut b = b"SQLite format 3\0".to_vec();
+        b.extend_from_slice(&[0u8; 100]);
+        b
+    }
+    /// tar.gz of the given regular members (names relative to `vol/`).
+    fn vol_archive(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let names: Vec<String> = files.iter().map(|(n, _)| format!("vol/{n}")).collect();
+        let entries: Vec<_> = names.iter().zip(files).map(|(n, (_, d))| (n.as_str(), T::Regular, 0o644u32, None, *d)).collect();
+        gz(&raw_tar(&entries))
+    }
+    /// Run `verify_volume` on `archive` with the given bounds; returns the result and the (removed) work dir.
+    async fn scan(ops: &Fake, archive: &[u8], bounds: &integrity::ScanBounds) -> (R<Value>, std::path::PathBuf, tempfile::TempDir) {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("a0.tar.gz");
+        std::fs::write(&f, archive).unwrap();
+        let work = d.path().join("v0");
+        let r = integrity::verify_volume(ops, &f, &work, &Limits::with_inflated(1 << 30), bounds).await;
+        (r, work, d)
+    }
+    const DEFAULT: integrity::ScanBounds = integrity::ScanBounds::DEFAULT;
+
+    #[tokio::test]
+    async fn volume_sqlite_good_file_passes_with_the_exact_helper_argv_on_a_private_copy() {
+        let ops = Fake::new();
+        let a = vol_archive(&[("data/kuma.db", &sqlite_bytes()), ("readme.txt", b"hello")]);
+        let (r, work, _d) = scan(&ops, &a, &DEFAULT).await;
+        let r = r.unwrap();
+        assert_eq!((r["status"].as_str(), r["sqlite_files"].as_u64(), r["checked"].as_u64(), r["skipped_count"].as_u64(), r["symlinks_ignored"].as_u64()), (Some("ok"), Some(1), Some(1), Some(0), Some(0)));
+        assert!(r.get("note").is_none());
+        let s = ops.0.lock().unwrap();
+        assert_eq!(s.checks.len(), 1);
+        assert_eq!(s.checks[0].1, vec!["/usr/bin/sqlite3".to_string(), "/v/f0/db".to_string(), PRAGMA.to_string()], "argv pinned exactly");
+        assert_eq!(s.checks[0].2, vec!["f0/db".to_string()], "the helper sees only the fixed-name copy, never the archive's names or the other members");
+        assert!(!work.exists(), "work dir removed after a pass");
+    }
+
+    #[tokio::test]
+    async fn volume_sqlite_wal_and_journal_siblings_are_copied_beside_the_copy() {
+        let ops = Fake::new();
+        let a = vol_archive(&[("a.db", &sqlite_bytes()), ("a.db-wal", b"wal bytes"), ("a.db-journal", b"j"), ("b.txt-wal", b"unrelated")]);
+        let (r, _, _d) = scan(&ops, &a, &DEFAULT).await;
+        assert_eq!(r.unwrap()["checked"], 1);
+        assert_eq!(ops.0.lock().unwrap().checks[0].2, vec!["f0/db".to_string(), "f0/db-journal".to_string(), "f0/db-wal".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn volume_sqlite_corruption_report_fails_with_the_member_path_and_no_engine_output_and_removes_the_work_dir() {
+        let ops = Fake::new();
+        let a = vol_archive(&[("data/kuma.db", &sqlite_bytes())]);
+        ops.0.lock().unwrap().check_out.push_back(out(0, "*** in database main ***\nPage 2: btree page corrupt\n"));
+        let (r, work, _d) = scan(&ops, &a, &DEFAULT).await;
+        let e = r.unwrap_err();
+        assert_eq!((e.code, e.detail.as_deref()), (Code::IntegrityFailed, Some("sqlite_volume")));
+        let res = e.result().unwrap();
+        assert_eq!((res["path"].as_str(), res["reason"].as_str()), (Some("data/kuma.db"), Some("integrity_check_failed")));
+        let text = res.to_string();
+        assert!(!text.contains("btree") && !text.contains("***"), "engine output never reaches the result");
+        assert!(!work.exists(), "work dir removed on failure too");
+    }
+
+    #[tokio::test]
+    async fn volume_sqlite_only_exit_zero_with_exactly_ok_passes_other_outcomes_have_closed_reasons() {
+        let a = vol_archive(&[("x.db", &sqlite_bytes())]);
+        for (o, reason) in [(out(0, ""), "integrity_check_failed"), (out(0, "ok\nextra\n"), "integrity_check_failed"), (out(0, "okay"), "integrity_check_failed"), (out(1, "ok\n"), "open_failed"), (out(2, ""), "open_failed")] {
+            let ops = Fake::new();
+            ops.0.lock().unwrap().check_out.push_back(o);
+            let e = scan(&ops, &a, &DEFAULT).await.0.unwrap_err();
+            assert_eq!((e.code, e.result().unwrap()["reason"].as_str().map(String::from)), (Code::IntegrityFailed, Some(reason.to_string())));
+        }
+        let ops = Fake::new();
+        ops.0.lock().unwrap().check_out.push_back(out(0, " ok \n"));
+        assert_eq!(scan(&ops, &a, &DEFAULT).await.0.unwrap()["status"], "ok");
+        for (o, code) in [(out(127, ""), Code::EngineUnavailable), (out(126, ""), Code::EngineUnavailable), (Err(Code::DeadlineExceeded), Code::DeadlineExceeded)] {
+            let ops = Fake::new();
+            ops.0.lock().unwrap().check_out.push_back(o);
+            assert_eq!(scan(&ops, &a, &DEFAULT).await.0.unwrap_err().code, code);
+        }
+    }
+
+    #[tokio::test]
+    async fn volume_without_sqlite_magic_reports_no_sqlite_found_and_starts_no_helper() {
+        let ops = Fake::new();
+        // a `.db` name is not enough; a 10-byte prefix of the magic is not enough
+        let a = vol_archive(&[("fake.db", b"this is not a database at all"), ("short.sqlite", b"SQLite for"), ("empty.db", b"")]);
+        let (r, work, _d) = scan(&ops, &a, &DEFAULT).await;
+        let r = r.unwrap();
+        assert_eq!((r["status"].as_str(), r["sqlite_files"].as_u64(), r["note"].as_str()), (Some("no_sqlite"), Some(0), Some("no_sqlite_found")));
+        assert!(ops.0.lock().unwrap().checks.is_empty());
+        assert!(!work.exists());
+    }
+
+    #[tokio::test]
+    async fn volume_sqlite_header_only_file_is_still_checked_and_the_engine_verdict_fails_it() {
+        let ops = Fake::new();
+        let a = vol_archive(&[("t.db", b"SQLite format 3\0")]); // exactly the 16 header bytes, nothing else
+        ops.0.lock().unwrap().check_out.push_back(out(1, "")); // `sqlite3`: file is not a database / disk image is malformed
+        let e = scan(&ops, &a, &DEFAULT).await.0.unwrap_err();
+        assert_eq!((e.code, e.result().unwrap()["path"].as_str().map(String::from)), (Code::IntegrityFailed, Some("t.db".to_string())));
+        assert_eq!(ops.0.lock().unwrap().checks.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn volume_archive_with_traversal_absolute_or_outside_members_is_refused_before_any_copy() {
+        for name in ["vol/../escape.db", "/etc/escape.db", "other/x.db", "vol/a/../../escape.db"] {
+            let ops = Fake::new();
+            let a = gz(&raw_tar(&[(name, T::Regular, 0o644, None, &sqlite_bytes())]));
+            let (r, work, d) = scan(&ops, &a, &DEFAULT).await;
+            assert_eq!(r.unwrap_err().code, Code::ArchiveInvalid, "{name}");
+            assert!(ops.0.lock().unwrap().checks.is_empty() && !work.exists(), "{name}");
+            assert!(!d.path().join("escape.db").exists() && !d.path().parent().unwrap().join("escape.db").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn volume_symlink_members_are_never_followed_or_copied_and_nothing_is_written_through_one() {
+        let ops = Fake::new();
+        let a = gz(&raw_tar(&[("vol/link.db", T::Symlink, 0o777, Some("/etc/passwd"), b""), ("vol/real.db", T::Regular, 0o644, None, &sqlite_bytes())]));
+        let (r, _, _d) = scan(&ops, &a, &DEFAULT).await;
+        let r = r.unwrap();
+        assert_eq!((r["checked"].as_u64(), r["symlinks_ignored"].as_u64()), (Some(1), Some(1)));
+        assert_eq!(ops.0.lock().unwrap().checks[0].2, vec!["f0/db".to_string()], "no link reached the helper's directory");
+        // a member below a symlinked directory is an escape attempt
+        let ops = Fake::new();
+        let a = gz(&raw_tar(&[("vol/d", T::Symlink, 0o777, Some("/tmp"), b""), ("vol/d/evil.db", T::Regular, 0o644, None, &sqlite_bytes())]));
+        assert_eq!(scan(&ops, &a, &DEFAULT).await.0.unwrap_err().code, Code::ArchiveInvalid);
+        assert!(ops.0.lock().unwrap().checks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn volume_sqlite_count_and_byte_bounds_skip_with_a_reason_and_never_fail() {
+        // default count bound: 33 databases -> 32 checked, 1 skipped
+        let ops = Fake::new();
+        let names: Vec<String> = (0..=MAX_FILES).map(|i| format!("d/{i:03}.db")).collect();
+        const MAX_FILES: usize = integrity::MAX_VOLUME_SQLITE_FILES;
+        let sq = sqlite_bytes();
+        let files: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), sq.as_slice())).collect();
+        let (r, _, _d) = scan(&ops, &vol_archive(&files), &DEFAULT).await;
+        let r = r.unwrap();
+        assert_eq!((r["sqlite_files"].as_u64(), r["checked"].as_u64(), r["skipped_count"].as_u64()), (Some(33), Some(32), Some(1)));
+        assert_eq!(r["skipped"][0], json!({"path": "d/032.db", "reason": "too_many_files"}));
+        assert_eq!(ops.0.lock().unwrap().checks.len(), 32);
+        // per-file bound (db + wal): the pair is over 120 bytes
+        let ops = Fake::new();
+        let small = integrity::ScanBounds { max_files: 8, max_file_bytes: 120, max_archive_bytes: 1000 };
+        let a = vol_archive(&[("big.db", &sq), ("big.db-wal", &[1u8; 50]), ("ok.db", &sq)]);
+        let (r, _, _d) = scan(&ops, &a, &small).await;
+        let r = r.unwrap();
+        assert_eq!((r["checked"].as_u64(), r["skipped"][0].clone()), (Some(1), json!({"path": "big.db", "reason": "file_too_large"})));
+        // per-archive budget: two 116-byte databases, budget 200
+        let ops = Fake::new();
+        let tight = integrity::ScanBounds { max_files: 8, max_file_bytes: 1000, max_archive_bytes: 200 };
+        let a = vol_archive(&[("a.db", &sq), ("b.db", &sq)]);
+        let (r, _, _d) = scan(&ops, &a, &tight).await;
+        let r = r.unwrap();
+        assert_eq!((r["checked"].as_u64(), r["skipped"][0].clone()), (Some(1), json!({"path": "b.db", "reason": "archive_budget"})));
+        // everything skipped: status says so (not `ok`), still not a failure
+        let ops = Fake::new();
+        let none = integrity::ScanBounds { max_files: 0, max_file_bytes: 1000, max_archive_bytes: 1000 };
+        let (r, _, _d) = scan(&ops, &a, &none).await;
+        assert_eq!(r.unwrap()["status"], "skipped");
+        assert!(ops.0.lock().unwrap().checks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn volume_sqlite_bounds_are_inclusive_exactly_at_the_limit() {
+        let sq = sqlite_bytes(); // 116 bytes
+        // per file: db + wal == max_file_bytes is accepted, one byte more is skipped
+        let a = vol_archive(&[("a.db", &sq), ("a.db-wal", &[1u8; 50])]);
+        for (max, checked, skipped) in [(166u64, 1u64, 0u64), (165, 0, 1)] {
+            let ops = Fake::new();
+            let (r, _, _d) = scan(&ops, &a, &integrity::ScanBounds { max_files: 8, max_file_bytes: max, max_archive_bytes: 10_000 }).await;
+            let r = r.unwrap();
+            assert_eq!((r["checked"].as_u64(), r["skipped_count"].as_u64()), (Some(checked), Some(skipped)), "max_file_bytes {max}");
+            if skipped == 1 {
+                assert_eq!(r["skipped"][0]["reason"], "file_too_large");
+            }
+        }
+        // per archive: two files filling the budget exactly are both checked, one byte less skips the second
+        let a = vol_archive(&[("a.db", &sq), ("b.db", &sq)]);
+        for (budget, checked) in [(232u64, 2u64), (231, 1)] {
+            let ops = Fake::new();
+            let (r, _, _d) = scan(&ops, &a, &integrity::ScanBounds { max_files: 8, max_file_bytes: 10_000, max_archive_bytes: budget }).await;
+            let r = r.unwrap();
+            assert_eq!(r["checked"].as_u64(), Some(checked), "max_archive_bytes {budget}");
+            if checked == 1 {
+                assert_eq!(r["skipped"][0], json!({"path": "b.db", "reason": "archive_budget"}));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn volume_reported_paths_are_cut_to_the_listed_maximum() {
+        // a 306-character member path (3 components of 100) built with a GNU long-name header
+        let path = format!("{}/{}/{}/x.db", "a".repeat(100), "b".repeat(100), "c".repeat(100));
+        let mut b = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_gnu();
+        h.set_size(sqlite_bytes().len() as u64);
+        h.set_mode(0o644);
+        h.set_entry_type(T::Regular);
+        b.append_data(&mut h, format!("vol/{path}"), sqlite_bytes().as_slice()).unwrap();
+        let a = gz(&b.into_inner().unwrap());
+        assert!(path.chars().count() > 256);
+        let expect: String = path.chars().take(256).collect();
+        // failure extra
+        let ops = Fake::new();
+        ops.0.lock().unwrap().check_out.push_back(out(1, ""));
+        let e = scan(&ops, &a, &DEFAULT).await.0.unwrap_err();
+        assert_eq!(e.result().unwrap()["path"].as_str(), Some(expect.as_str()));
+        // skipped entry
+        let ops = Fake::new();
+        let (r, _, _d) = scan(&ops, &a, &integrity::ScanBounds { max_files: 0, max_file_bytes: 1000, max_archive_bytes: 1000 }).await;
+        let r = r.unwrap();
+        assert_eq!(r["skipped"][0]["path"].as_str(), Some(expect.as_str()));
+        assert_eq!(r["skipped"][0]["path"].as_str().unwrap().chars().count(), 256);
+    }
+
+    #[tokio::test]
+    async fn restore_verify_volumes_is_opt_in_validated_and_cleans_up() {
+        let r = rig(HostRole::Test, &["127.0.0.1"]);
+        let ops = Fake::new();
+        let (_srv, vol, db) = staged(&r, &ops).await;
+        // opt-in: volumes without checks is accepted; the result carries volume_scan
+        let p = merge(test_header(&r, RID), json!({"manifest_sha256": r.v.stage_world.sha256, "checks": [], "volumes": [vol]}));
+        let res = run_verify(&r, &ops, &p).await.unwrap();
+        assert_eq!(res["checks"], json!([]));
+        assert_eq!(res["volume_scan"][0]["index"], vol);
+        assert!(["ok", "no_sqlite"].contains(&res["volume_scan"][0]["status"].as_str().unwrap()));
+        assert!(!r.root.join("restore/app/.portabase/verify").exists(), "private copies removed");
+        // absent `volumes`: today's result shape, no volume_scan key
+        let p = verify_payload(&r, test_header(&r, RID), json!([{"index": db, "engine": "postgresql"}]));
+        assert!(run_verify(&r, &ops, &p).await.unwrap().get("volume_scan").is_none());
+        // a non-volume artifact in `volumes`, an unknown index, duplicates, empty and > 100 are refused
+        for (vols, code) in [(json!([db]), Code::ManifestMismatch), (json!([9]), Code::ManifestMismatch), (json!([vol, vol]), Code::PayloadInvalid), (json!([]), Code::PayloadInvalid), (json!((0..101).collect::<Vec<_>>()), Code::PayloadInvalid)] {
+            let p = merge(test_header(&r, RID), json!({"manifest_sha256": r.v.stage_world.sha256, "checks": [], "volumes": vols}));
+            assert_eq!(run_verify(&r, &ops, &p).await.unwrap_err().code, code, "{vols}");
+        }
+        // staged volume altered after stage: refused before any scan
+        let f = r.root.join(format!("restore/app/.portabase/stage/a{vol}.tar.gz"));
+        let mut bytes = std::fs::read(&f).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        std::fs::write(&f, &bytes).unwrap();
+        let p = merge(test_header(&r, RID), json!({"manifest_sha256": r.v.stage_world.sha256, "checks": [], "volumes": [vol]}));
+        let e = run_verify(&r, &ops, &p).await.unwrap_err();
+        assert_eq!((e.code, e.artifact), (Code::ChecksumMismatch, Some(vol)));
+    }
 }

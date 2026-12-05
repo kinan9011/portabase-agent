@@ -3,7 +3,7 @@
 //! runs the engine's own reader in a hardened helper container (no network, caps dropped, read-only rootfs, helper label): `sqlite3 … PRAGMA integrity_check` or
 //! `pg_restore -f /dev/null` (reads and decompresses every TOC entry and data block, writes nothing, needs no server). The result carries codes and counts only:
 //! never stdout content, a path or a stderr line.
-use super::artifact;
+use super::artifact::{self, Limits};
 use super::docker_ops::DockerOps;
 use super::journal::Journal;
 use super::manifest::{self, Expect, Role};
@@ -12,7 +12,9 @@ use super::workspace::{Claim, Workspace};
 use super::{CheckRef, Code, Engine, Failure, Purpose, R, RestoreEnv, Task, VerifyBody, paths, split};
 use crate::fork::crypto::Pin;
 use serde_json::{Value, json};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::collections::BTreeMap;
+use std::io::{BufReader, Read};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -21,6 +23,28 @@ const PG_BASE: &str = "/usr/lib/postgresql";
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 /// Per helper run (one file / one dump). The task deadline (`DEADLINE_VERIFY`) bounds the sum.
 const HELPER_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+// ---- #164: SQLite files inside volume archives ----------------------------------------------------------------------------------------------
+/// Per volume archive: SQLite files checked (further candidates are skipped with `too_many_files`, never a failure).
+pub const MAX_VOLUME_SQLITE_FILES: usize = 32;
+/// Per SQLite file: database + `-wal` + `-journal` bytes copied (`file_too_large` above).
+pub const MAX_VOLUME_SQLITE_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Per volume archive: all copied bytes (`archive_budget` above).
+pub const MAX_VOLUME_SQLITE_ARCHIVE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+/// Listed skips per archive in the result (the rest is only counted in `skipped_count`).
+const MAX_SKIPS_LISTED: usize = 32;
+const MAX_PATH_LISTED: usize = 256;
+const SQLITE_PRAGMA: &str = "PRAGMA temp_store=MEMORY; PRAGMA integrity_check;";
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ScanBounds {
+    pub max_files: usize,
+    pub max_file_bytes: u64,
+    pub max_archive_bytes: u64,
+}
+impl ScanBounds {
+    pub const DEFAULT: ScanBounds = ScanBounds { max_files: MAX_VOLUME_SQLITE_FILES, max_file_bytes: MAX_VOLUME_SQLITE_FILE_BYTES, max_archive_bytes: MAX_VOLUME_SQLITE_ARCHIVE_BYTES };
+}
 
 /// Highest `<base>/<n>/bin/pg_restore` (numeric sort of `<n>`), as an absolute path.
 pub fn pg_restore_bin_in(base: &Path) -> Option<String> {
@@ -111,7 +135,7 @@ pub(crate) async fn check_sqlite(ops: &dyn DockerOps, dir: &Path) -> R<usize> {
         return Err(Failure::with(Code::IntegrityFailed, "no_sqlite_file"));
     }
     for rel in &files {
-        let argv = vec![SQLITE_BIN.to_string(), vpath(rel), "PRAGMA temp_store=MEMORY; PRAGMA integrity_check;".to_string()];
+        let argv = vec![SQLITE_BIN.to_string(), vpath(rel), SQLITE_PRAGMA.to_string()];
         classify("sqlite", &ops.helper_check(dir, argv, HELPER_TIMEOUT).await?, true)?;
     }
     Ok(files.len())
@@ -151,9 +175,152 @@ async fn check_pg(ops: &dyn DockerOps, dir: &Path, pg_bin: Option<&str>) -> R<us
     Ok(1)
 }
 
-fn bounds_ok(checks: &[CheckRef]) -> bool {
+// ---- volume archive scan (#164) --------------------------------------------------------------------------------------------------------------
+struct Member {
+    size: u64,
+    magic: bool,
+}
+
+/// Member name below the `vol/` top directory (the archive was audited: no `..`, no absolute name, no control characters). `None` = the top directory itself.
+fn member_key(raw: &[u8]) -> Option<String> {
+    let name = String::from_utf8_lossy(raw);
+    let p: Vec<&str> = name.split('/').filter(|s| !s.is_empty() && *s != ".").skip(1).collect();
+    (!p.is_empty()).then(|| p.join("/"))
+}
+fn listed(path: &str) -> String {
+    path.chars().take(MAX_PATH_LISTED).collect()
+}
+fn open_archive(path: &Path) -> R<tar::Archive<BufReader<flate2::bufread::GzDecoder<BufReader<std::fs::File>>>>> {
+    let f = std::fs::File::open(path).map_err(|_| Failure::from(Code::RestoreFailed))?;
+    Ok(tar::Archive::new(BufReader::new(flate2::bufread::GzDecoder::new(BufReader::new(f)))))
+}
+fn is_regular(ty: tar::EntryType) -> bool {
+    ty.is_file() || ty == tar::EntryType::Continuous
+}
+
+/// A failing helper run of one SQLite file of a volume archive: exit 0 with stdout other than `ok` is a corruption report, any other non-zero exit is an open error.
+/// Only the closed reason and the member path (a name, never content) leave this function; stdout / stderr are dropped.
+fn classify_volume(path: &str, out: &super::docker_ops::CheckOut) -> R<()> {
+    let reason = match out.code {
+        126 | 127 => return Err(Code::EngineUnavailable.into()),
+        0 if String::from_utf8_lossy(&out.stdout).trim() == "ok" => return Ok(()),
+        0 => "integrity_check_failed",
+        _ => "open_failed",
+    };
+    Err(Failure::with(Code::IntegrityFailed, "sqlite_volume").with_extra(json!({"path": listed(path), "reason": reason})))
+}
+
+/// Scan ONE audited volume archive (the staged plaintext `a<i>.tar.gz`, never the restored volume itself) for SQLite files by magic header and check each with
+/// `PRAGMA integrity_check` in the helper. Candidates are copied under fixed names (`f<N>/db`, `db-wal`, `db-journal`) into `work`: archive names never become
+/// filesystem paths and no link is ever created, so nothing can land outside `work`. `work` must already exist (private, empty).
+pub(crate) async fn scan_volume(ops: &dyn DockerOps, staged: &Path, work: &Path, lim: &Limits, bounds: &ScanBounds) -> R<Value> {
+    artifact::audit_tar(staged, Some("vol"), lim).map_err(Failure::from)?; // traversal / absolute / write-through-symlink / specials: refused before any copy
+    // pass 1: names, sizes and magic of every regular member (nothing written); the last member of a name wins, like an extraction would
+    let mut members: BTreeMap<String, Member> = BTreeMap::new();
+    let mut symlinks = 0usize;
+    for e in open_archive(staged)?.entries().map_err(|_| Failure::from(Code::ArchiveInvalid))? {
+        let mut e = e.map_err(|_| Failure::from(Code::ArchiveInvalid))?;
+        let ty = e.header().entry_type();
+        if ty.is_symlink() {
+            symlinks += 1; // never read, never followed, never copied
+            continue;
+        }
+        let Some(key) = member_key(&e.path_bytes()) else { continue };
+        if !is_regular(ty) {
+            continue;
+        }
+        let size = e.header().size().map_err(|_| Failure::from(Code::ArchiveInvalid))?;
+        let mut head = Vec::with_capacity(16);
+        let magic = size >= 16 && e.by_ref().take(16).read_to_end(&mut head).is_ok() && head == SQLITE_MAGIC;
+        members.insert(key, Member { size, magic });
+    }
+    let candidates: Vec<&String> = members.iter().filter(|(_, m)| m.magic).map(|(k, _)| k).collect();
+    let size_of = |k: &str| members.get(k).map_or(0, |m| m.size);
+    // bounds: a candidate over a bound is skipped with a reason, never a failure
+    let mut accepted: Vec<(String, Option<String>, Option<String>)> = Vec::new(); // (db, wal, journal) member keys
+    let mut skipped: Vec<(String, &'static str)> = Vec::new();
+    let mut budget = 0u64;
+    for k in &candidates {
+        let (wal, jrn) = (format!("{k}-wal"), format!("{k}-journal"));
+        let (wal, jrn) = (members.contains_key(&wal).then_some(wal), members.contains_key(&jrn).then_some(jrn));
+        let total = size_of(k) + wal.as_deref().map_or(0, size_of) + jrn.as_deref().map_or(0, size_of);
+        let reason = if accepted.len() >= bounds.max_files {
+            Some("too_many_files")
+        } else if total > bounds.max_file_bytes {
+            Some("file_too_large")
+        } else if budget.saturating_add(total) > bounds.max_archive_bytes {
+            Some("archive_budget")
+        } else {
+            None
+        };
+        match reason {
+            Some(r) => skipped.push(((*k).clone(), r)),
+            None => {
+                budget += total;
+                accepted.push(((*k).clone(), wal, jrn));
+            }
+        }
+    }
+    // pass 2: copy the accepted members under fixed names (bounded by the size read in pass 1)
+    if !accepted.is_empty() {
+        let mut dest: BTreeMap<&str, (usize, &str)> = BTreeMap::new();
+        for (n, (db, wal, jrn)) in accepted.iter().enumerate() {
+            dest.insert(db, (n, "db"));
+            if let Some(w) = wal {
+                dest.insert(w, (n, "db-wal"));
+            }
+            if let Some(j) = jrn {
+                dest.insert(j, (n, "db-journal"));
+            }
+        }
+        for e in open_archive(staged)?.entries().map_err(|_| Failure::from(Code::ArchiveInvalid))? {
+            let mut e = e.map_err(|_| Failure::from(Code::ArchiveInvalid))?;
+            if !is_regular(e.header().entry_type()) {
+                continue;
+            }
+            let Some(key) = member_key(&e.path_bytes()) else { continue };
+            let Some(&(n, leaf)) = dest.get(key.as_str()) else { continue };
+            let dir = work.join(format!("f{n}"));
+            if !dir.is_dir() {
+                std::fs::DirBuilder::new().mode(0o700).create(&dir).map_err(|_| Failure::from(Code::RestoreFailed))?;
+            }
+            let mut out = std::fs::OpenOptions::new().create(true).truncate(true).write(true).mode(0o600).open(dir.join(leaf)).map_err(|_| Failure::from(Code::RestoreFailed))?;
+            let want = e.header().size().map_err(|_| Failure::from(Code::ArchiveInvalid))?;
+            std::io::copy(&mut e.by_ref().take(want), &mut out).map_err(|err| Failure::from(if err.raw_os_error() == Some(28) { Code::DiskFull } else { Code::ArchiveInvalid }))?;
+        }
+        normalize(work);
+    }
+    for (n, (db, _, _)) in accepted.iter().enumerate() {
+        let argv = vec![SQLITE_BIN.to_string(), format!("/v/f{n}/db"), SQLITE_PRAGMA.to_string()];
+        classify_volume(db, &ops.helper_check(work, argv, HELPER_TIMEOUT).await?)?;
+    }
+    let skipped_json: Vec<Value> = skipped.iter().take(MAX_SKIPS_LISTED).map(|(p, r)| json!({"path": listed(p), "reason": r})).collect();
+    let found = candidates.len();
+    let mut res = json!({
+        "status": if found == 0 { "no_sqlite" } else if accepted.is_empty() { "skipped" } else { "ok" },
+        "sqlite_files": found, "checked": accepted.len(), "skipped_count": skipped.len(), "skipped": skipped_json, "symlinks_ignored": symlinks,
+    });
+    if found == 0 {
+        res["note"] = json!("no_sqlite_found");
+    }
+    Ok(res)
+}
+
+/// `scan_volume` in its own private directory that never outlives the call, whatever the outcome.
+pub(crate) async fn verify_volume(ops: &dyn DockerOps, staged: &Path, work: &Path, lim: &Limits, bounds: &ScanBounds) -> R<Value> {
+    let r = async {
+        make_private_dir(work)?;
+        scan_volume(ops, staged, work, lim, bounds).await
+    }
+    .await;
+    let _ = std::fs::remove_dir_all(work);
+    r
+}
+
+fn bounds_ok(checks: &[CheckRef], volumes: &[usize]) -> bool {
     let mut seen = std::collections::HashSet::new();
-    (1..=100).contains(&checks.len()) && checks.iter().all(|c| seen.insert(c.index))
+    let mut seen_vol = std::collections::HashSet::new();
+    (1..=100).contains(&(checks.len() + volumes.len())) && checks.iter().all(|c| seen.insert(c.index)) && volumes.iter().all(|i| seen_vol.insert(*i))
 }
 
 pub async fn run(env: &RestoreEnv, ops: &dyn DockerOps, pins: &[Pin], t: &Task<'_>, payload: &[u8]) -> R<Value> {
@@ -167,7 +334,7 @@ pub(crate) async fn run_with(env: &RestoreEnv, ops: &dyn DockerOps, pins: &[Pin]
     if h.purpose != Purpose::TestRestore {
         return Err(Code::ModeUnsupported.into()); // only a data-only test restore is engine-checked
     }
-    if !super::is_hex64(&b.manifest_sha256) || !bounds_ok(&b.checks) {
+    if !super::is_hex64(&b.manifest_sha256) || !bounds_ok(&b.checks, &b.volumes) {
         return Err(Code::PayloadInvalid.into());
     }
     let ws_path = paths::check_task_path(&env.roots, &env.state_dir, &h.workspace)?;
@@ -189,11 +356,17 @@ async fn inner(env: &RestoreEnv, ops: &dyn DockerOps, pins: &[Pin], t: &Task<'_>
     let verify_root = ws.meta().join("verify");
     let r = checks(ops, &ws, &m, b, t, j, pg_bin, &verify_root).await;
     let _ = std::fs::remove_dir_all(&verify_root); // every outcome: nothing of the private copies outlives the task
-    r.map(|done| json!({"checks": done, "seconds": started.elapsed().as_secs()}))
+    r.map(|(done, scans)| {
+        let mut res = json!({"checks": done, "seconds": started.elapsed().as_secs()});
+        if !b.volumes.is_empty() {
+            res["volume_scan"] = json!(scans); // #164: additive, only when the dashboard asked for it
+        }
+        res
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn checks(ops: &dyn DockerOps, ws: &Workspace, m: &manifest::ManifestV1, b: &VerifyBody, t: &Task<'_>, j: &mut Journal, pg_bin: Option<&str>, verify_root: &Path) -> R<Vec<Value>> {
+async fn checks(ops: &dyn DockerOps, ws: &Workspace, m: &manifest::ManifestV1, b: &VerifyBody, t: &Task<'_>, j: &mut Journal, pg_bin: Option<&str>, verify_root: &Path) -> R<(Vec<Value>, Vec<Value>)> {
     let mut done = Vec::new();
     let mut ordered: Vec<&CheckRef> = b.checks.iter().collect();
     ordered.sort_by_key(|c| c.index);
@@ -204,16 +377,7 @@ async fn checks(ops: &dyn DockerOps, ws: &Workspace, m: &manifest::ManifestV1, b
         if role != want {
             return Err(Failure::with(Code::ManifestMismatch, role_name(role)).at(c.index));
         }
-        let (Some(sha), Some(size)) = (a.plaintext_sha256.clone(), a.plaintext_size) else { return Err(Failure::with(Code::ChecksumMismatch, "no_expected_hash").at(c.index)) };
-        let staged = staged_file(ws, c.index);
-        if !staged.is_file() {
-            return Err(Failure::with(Code::RestoreFailed, "not_staged").at(c.index));
-        }
-        // close the gap between stage and verify: the staged bytes must still be the signed plaintext
-        match crate::fork::hash::plaintext_hash(&staged).await {
-            Ok((s, n)) if s == sha && n == size => {}
-            _ => return Err(Failure::from(Code::ChecksumMismatch).at(c.index)),
-        }
+        let (sha, staged) = rehash(ws, a, c.index).await?;
         let dir = verify_root.join(format!("a{}", c.index));
         let r: R<usize> = async {
             make_private_dir(&dir)?;
@@ -231,5 +395,35 @@ async fn checks(ops: &dyn DockerOps, ws: &Workspace, m: &manifest::ManifestV1, b
         j.step(t.id, t.ty, &step, true, Some(&sha));
         done.push(json!({"index": c.index, "engine": if c.engine == Engine::Sqlite { "sqlite" } else { "postgresql" }, "status": "ok", "files": n}));
     }
-    Ok(done)
+    // #164: volume archives (opt-in `volumes`): SQLite files inside them are checked on a private copy
+    let mut scans = Vec::new();
+    let mut vols: Vec<usize> = b.volumes.clone();
+    vols.sort_unstable();
+    for index in vols {
+        let a = m.artifacts.get(index).ok_or_else(|| Failure::from(Code::ManifestMismatch).at(index))?;
+        let role = manifest::role(a);
+        if role != Role::Volume {
+            return Err(Failure::with(Code::ManifestMismatch, role_name(role)).at(index));
+        }
+        let (sha, staged) = rehash(ws, a, index).await?;
+        let lim = Limits::with_inflated(a.plaintext_size.unwrap_or(0).saturating_mul(1024).max(1 << 30)); // the formula `restore_stage` audited with
+        let mut scan = verify_volume(ops, &staged, &verify_root.join(format!("v{index}")), &lim, &ScanBounds::DEFAULT).await.map_err(|f| f.at(index))?;
+        scan["index"] = json!(index);
+        j.step(t.id, t.ty, &format!("verify:vol:{index}"), true, Some(&sha));
+        scans.push(scan);
+    }
+    Ok((done, scans))
+}
+
+/// The staged archive of manifest artifact `index` must still be the signed plaintext (closes the gap between stage and verify). Returns (signed sha, staged path).
+async fn rehash(ws: &Workspace, a: &manifest::Artifact, index: usize) -> R<(String, PathBuf)> {
+    let (Some(sha), Some(size)) = (a.plaintext_sha256.clone(), a.plaintext_size) else { return Err(Failure::with(Code::ChecksumMismatch, "no_expected_hash").at(index)) };
+    let staged = staged_file(ws, index);
+    if !staged.is_file() {
+        return Err(Failure::with(Code::RestoreFailed, "not_staged").at(index));
+    }
+    match crate::fork::hash::plaintext_hash(&staged).await {
+        Ok((s, n)) if s == sha && n == size => Ok((sha, staged)),
+        _ => Err(Failure::from(Code::ChecksumMismatch).at(index)),
+    }
 }

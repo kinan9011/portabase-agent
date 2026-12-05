@@ -92,9 +92,9 @@ fn codes_types_and_targeted_list_equal_the_dashboards() {
     assert_eq!(Code::RESTORE.iter().map(|c| c.as_str().to_string()).collect::<Vec<_>>(), v.codes);
     let mut got: Vec<_> = v.types.keys().cloned().collect();
     got.sort();
-    // #149: types the agent knows before the dashboard's shared vectors list them (D8 regenerates the vectors, then this list is emptied). Each must still be ABSENT
-    // from the vectors, so the exemption fails loudly the moment the dashboard catches up. Equality stays enforced for every other type.
-    const PENDING_DASHBOARD: [&str; 1] = ["restore_settle_probe"];
+    // #149: types the agent knows before the dashboard's shared vectors list them. Each must still be ABSENT from the vectors, so the exemption fails loudly the moment the
+    // dashboard catches up. Empty since the vectors gained `restore_settle_probe` (D8); equality is enforced for every type.
+    const PENDING_DASHBOARD: [&str; 0] = [];
     for p in PENDING_DASHBOARD {
         assert!(!v.types.contains_key(p) && !v.targeted.iter().any(|t| t == p), "{p} is in the dashboard vectors now: drop it from PENDING_DASHBOARD");
     }

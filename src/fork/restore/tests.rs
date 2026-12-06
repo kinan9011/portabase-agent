@@ -94,7 +94,7 @@ fn codes_types_and_targeted_list_equal_the_dashboards() {
     got.sort();
     // #149: types the agent knows before the dashboard's shared vectors list them. Each must still be ABSENT from the vectors, so the exemption fails loudly the moment the
     // dashboard catches up. Emptied once when the vectors gained `restore_settle_probe` (D8). #141: `restore_host_facts` waits for the dashboard half (D10).
-    const PENDING_DASHBOARD: [&str; 1] = ["restore_host_facts"];
+    const PENDING_DASHBOARD: [&str; 0] = [];
     for p in PENDING_DASHBOARD {
         assert!(!v.types.contains_key(p) && !v.targeted.iter().any(|t| t == p), "{p} is in the dashboard vectors now: drop it from PENDING_DASHBOARD");
     }
